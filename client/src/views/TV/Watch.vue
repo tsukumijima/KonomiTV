@@ -17,6 +17,10 @@ import Utils from '@/utils';
 // data() 内に記述すると再帰的にリアクティブ化され重くなる上リアクティブにする必要自体がないので、グローバル変数にしている
 let player_controller: PlayerController | null = null;
 
+// init() と destroy() の非同期競合を防ぐための世代カウンタ
+// チャンネル切り替えや画面離脱で destroy() が呼ばれた後に、古い init() が PlayerController を立ち上げるのを防ぐ
+let init_generation = 0;
+
 export default defineComponent({
     name: 'TV-Watch',
     components: {
@@ -95,6 +99,9 @@ export default defineComponent({
         // 再生セッションを初期化する
         async init() {
 
+            // この init() 呼び出しの世代を記録し、途中で destroy() や新しい init() が走った場合は中断できるようにする
+            const current_generation = ++init_generation;
+
             // 00秒までの残り秒数を取得
             // 現在 16:01:34 なら 26 (秒) になる
             const residue_second = 60 - new Date().getSeconds();
@@ -115,6 +122,9 @@ export default defineComponent({
 
             // チャンネル情報を更新 (初回)
             await this.channelsStore.update();
+            if (current_generation !== init_generation) {
+                return;
+            }
 
             // URL 上のチャンネル ID が未定義なら実行しない (フェイルセーフ)
             // 基本あり得ないはずだが、念のため
@@ -127,18 +137,38 @@ export default defineComponent({
             // URL で指定された display_channel_id に紐づくチャンネル情報がないことを示しているので、404 ページにリダイレクト
             if (this.channelsStore.channel.current.name === 'チャンネル情報取得エラー') {
                 await Utils.sleep(3);  // 3秒待機
+                if (current_generation !== init_generation) {
+                    return;
+                }
                 this.$router.push({path: '/not-found/'});
                 return;
             }
 
+            // 初回チャンネル情報取得の失敗や画面離脱直後などでダミー値 (NID0-SID0) のままの場合はプレイヤーを初期化しない
+            if (this.channelsStore.channel.current.id === 'NID0-SID0') {
+                return;
+            }
+
             // PlayerController を初期化
-            player_controller = new PlayerController('Live');
-            await player_controller.init();
+            const controller = new PlayerController('Live');
+            player_controller = controller;
+            await controller.init();
+
+            // init() の待機中にチャンネル切り替えや画面離脱が起きた場合は、初期化し終えたインスタンスを確実に破棄する
+            if (current_generation !== init_generation) {
+                if (player_controller === controller) {
+                    player_controller = null;
+                }
+                await controller.destroy();
+            }
         },
 
         // 再生セッションを破棄する
         // チャンネルを切り替える際に実行される
         async destroy() {
+
+            // 進行中の古い init() を無効化する
+            init_generation++;
 
             // clearInterval() ですべての setInterval(), setTimeout() の実行を止める
             // clearInterval() と clearTimeout() は中身共通なので問題ない
