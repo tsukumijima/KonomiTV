@@ -4,7 +4,7 @@
 import asyncio
 import os
 import shutil
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -12,6 +12,7 @@ from typing import Any
 import anyio
 import httpx2 as httpx
 import pytest
+import pytest_asyncio
 
 from app.constants import JST
 from app.streams.VideoStream import VideoStream
@@ -145,6 +146,53 @@ async def EnsureStreamingRecording(client: httpx.AsyncClient, recorded_folder: P
 
     # 監視で見つかり、番組情報を解析して登録されるまで待つ
     return await WaitUntil(lambda: GetRecordedProgramByPath(client, recorded_path))
+
+
+def WatchSessionDiscarded(monkeypatch: pytest.MonkeyPatch, session_id: str) -> asyncio.Event:
+    """
+    指定したセッション ID の録画視聴セッションが破棄されたタイミングでセットされるイベントを返す
+
+    Args:
+        monkeypatch (pytest.MonkeyPatch): 破棄処理を一時的にフックするための MonkeyPatch
+        session_id (str): 破棄を監視するセッション ID
+
+    Returns:
+        asyncio.Event: 対象セッションの VideoStream.destroy() が完了したときにセットされるイベント
+    """
+
+    discarded_event = asyncio.Event()
+    original_destroy = VideoStream.destroy
+
+    async def WrappedDestroy(self: VideoStream) -> None:
+        await original_destroy(self)
+        if self.session_id == session_id:
+            discarded_event.set()
+
+    monkeypatch.setattr(VideoStream, 'destroy', WrappedDestroy)
+    return discarded_event
+
+
+@pytest_asyncio.fixture(scope='module', loop_scope='session', autouse=True)
+async def cleanup_streaming_recording(client: httpx.AsyncClient) -> AsyncGenerator[None]:
+    """
+    このテストモジュールで録画フォルダへ配置したテスト用録画ファイルを終了後に削除する
+    ほかのテストモジュールと実行順が変わっても、録画一覧の件数検証と干渉しないようにする
+
+    Args:
+        client (httpx.AsyncClient): テスト用のサーバーにつないだクライアント
+    """
+
+    yield
+
+    streaming_folder = RECORDED_FOLDER / 'streaming'
+    recorded_path = streaming_folder / STREAMING_FIXTURE_FILE_NAME
+    if await anyio.Path(recorded_path).exists() is True:
+        recorded_path.unlink(missing_ok=True)
+        async def IsRecordedProgramGone() -> bool:
+            return await GetRecordedProgramByPath(client, recorded_path) is None
+        await WaitUntil(IsRecordedProgramGone)
+    if await anyio.Path(streaming_folder).exists() is True:
+        shutil.rmtree(streaming_folder, ignore_errors=True)
 
 
 # =====================================================================================
@@ -351,15 +399,16 @@ async def test_keep_alive__recreates_session_after_timeout(
     recorded_program = await EnsureStreamingRecording(client, recorded_folder)
 
     # セッションの生存期限を短くして、破棄を待つ時間を抑える
-    monkeypatch.setattr(VideoStream, 'SESSION_TIMEOUT', 2.0)
     session_id = 'e2e-keep-alive-timeout'
     base_url = f'/api/streams/video/{recorded_program["id"]}/1080p'
+    monkeypatch.setattr(VideoStream, 'SESSION_TIMEOUT', 2.0)
+    discarded_event = WatchSessionDiscarded(monkeypatch, session_id)
 
     response = await client.get(f'{base_url}/playlist', params = {'session_id': session_id})
     assert response.status_code == 200, response.text
 
-    # 最後のリクエストから SESSION_TIMEOUT を超えて放置し、セッションが破棄されるのを待つ
-    await asyncio.sleep(VideoStream.SESSION_TIMEOUT + 2)
+    # 最後のリクエストから SESSION_TIMEOUT を超えて放置し、セッションが実際に破棄されるまで待つ
+    await asyncio.wait_for(discarded_event.wait(), timeout=10.0)
 
     # 破棄された後でも、同じ session_id で Keep-Alive を送るとセッションが作り直されて 204 が返る
     response = await client.put(f'{base_url}/keep-alive', params = {'session_id': session_id})
@@ -449,9 +498,10 @@ async def test_session_lifecycle__playback_continues_after_session_is_discarded(
     ## 次のセグメントのエンコード中に破棄されないよう、セグメントを要求する前にタイムアウトを元の値に戻す
     with monkeypatch.context() as timeout_patch:
         timeout_patch.setattr(VideoStream, 'SESSION_TIMEOUT', 2.0)
+        discarded_event = WatchSessionDiscarded(timeout_patch, session_id)
         response = await client.put(f'{base_url}/keep-alive', params = {'session_id': session_id})
         assert response.status_code == 204
-        await asyncio.sleep(VideoStream.SESSION_TIMEOUT + 2)
+        await asyncio.wait_for(discarded_event.wait(), timeout=10.0)
 
     # プレイリストを取り直さずに次のセグメントを要求しても、セッションが作り直されて再生が続く
     response = await client.get(
