@@ -178,9 +178,16 @@ class _ServerSettingsGeneral(BaseModel):
                 )
             # 現在の EpgTimerSrv の動作ステータスを取得できるか試してみる
             async def GetEDCBStatusForStartup() -> Literal['Normal', 'Recording', 'EPGGathering', 'Unknown']:
+                """
+                起動時の EDCB 接続確認を行い、必要に応じて応答が得られるまで一定時間待機する
+
+                Returns:
+                    Literal['Normal', 'Recording', 'EPGGathering', 'Unknown']: 取得した EpgTimerSrv の動作ステータス
+                """
+
                 status = await EDCBUtil.getEDCBStatus(edcb_url)
-                wait_for_edcb = type(info.context) is dict and info.context.get('wait_for_edcb') is True
-                if status != 'Unknown' or not wait_for_edcb:
+                is_wait_for_edcb = type(info.context) is dict and info.context.get('wait_for_edcb') is True
+                if status != 'Unknown' or is_wait_for_edcb is False:
                     return status
 
                 # Windows サービスでは、ログオン時に起動する EpgTimerSrv の応答を一定時間待つ
