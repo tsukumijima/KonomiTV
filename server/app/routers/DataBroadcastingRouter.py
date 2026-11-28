@@ -24,6 +24,30 @@ router = APIRouter(
 # 以下の API 実装は web-bml での実装を Python に移植したもの (with GPT-4)
 # ref: https://github.com/tsukumijima/web-bml/blob/master/server/index.ts#L195-L296
 
+# 上流サーバーからデータ放送ブラウザへそのまま転送を許可するレスポンスヘッダー
+ALLOWED_PROXY_RESPONSE_HEADERS: tuple[str, ...] = (
+    'accept-ranges',
+    'authentication-info',
+    'last-modified',
+    'pragma',
+    'date',
+    'cache-control',
+    'age',
+    'expire',
+    'content-language',
+    'content-location',
+    'content-type',
+)
+
+# ブラウザによる直接の文書表示や埋め込みとみなして拒否する Sec-Fetch-Dest の値
+FORBIDDEN_PROXY_FETCH_DESTS: tuple[str, ...] = (
+    'document',
+    'iframe',
+    'frame',
+    'object',
+    'embed',
+)
+
 
 async def ResolveHost(host: str, family: socket.AddressFamily = socket.AF_UNSPEC) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
     """
@@ -76,6 +100,58 @@ async def RejectNonGlobalDestination(request: httpx.Request) -> None:
             )
 
 
+def RejectBrowserNavigationRequest(request: Request) -> None:
+    """
+    ブラウザの通常のページ遷移や iframe 埋め込みによるデータ放送プロキシ API へのアクセスを拒否する。
+    データ放送プロキシ API は web-bml からの fetch / XHR 専用のエンドポイントであり、
+    外部 HTML をブラウザ文書として直接開かせた場合の同一オリジン XSS を防ぐためにナビゲーション要求を遮断する。
+
+    Args:
+        request (Request): 受信した HTTP リクエスト
+
+    Raises:
+        HTTPException: ブラウザの文書ナビゲーションまたは埋め込み要求と判定された場合
+    """
+
+    # Fetch Metadata ヘッダーからブラウザの直接遷移や埋め込み要求を判定する
+    sec_fetch_mode = request.headers.get('sec-fetch-mode', '').lower()
+    sec_fetch_dest = request.headers.get('sec-fetch-dest', '').lower()
+    is_browser_navigation = sec_fetch_mode == 'navigate' or sec_fetch_dest in FORBIDDEN_PROXY_FETCH_DESTS
+    if is_browser_navigation is True:
+        logging.error(
+            f'[DataBroadcastingRouter][RejectBrowserNavigationRequest] Direct browser navigation is not allowed. '
+            f'sec_fetch_mode: {sec_fetch_mode}, sec_fetch_dest: {sec_fetch_dest}',
+        )
+        raise HTTPException(
+            status_code = status.HTTP_403_FORBIDDEN,
+            detail = 'Direct browser navigation to this proxy endpoint is not allowed',
+        )
+
+
+def BuildProxyResponseHeaders(upstream_headers: httpx.Headers) -> dict[str, str]:
+    """
+    上流サーバーのレスポンスヘッダーから転送許可済みのヘッダーだけを抽出し、
+    ブラウザで直接開かれた際のスクリプト実行と同一オリジン権限を遮断するセキュリティヘッダーを付与する。
+
+    Args:
+        upstream_headers (httpx.Headers): 上流サーバーから返却されたレスポンスヘッダー
+
+    Returns:
+        dict[str, str]: クライアントへ返すレスポンスヘッダー
+    """
+
+    # データ放送ブラウザの動作に必要な上流ヘッダーだけを転送対象として抽出する
+    response_headers: dict[str, str] = {}
+    for key, value in upstream_headers.items():
+        if key.lower() in ALLOWED_PROXY_RESPONSE_HEADERS:
+            response_headers[key] = value
+
+    # 仮にブラウザで直接レスポンスが開かれた場合でも同一オリジン上でスクリプトが動作しないようサンドボックス化する
+    response_headers['Content-Security-Policy'] = 'sandbox'
+    response_headers['X-Content-Type-Options'] = 'nosniff'
+    return response_headers
+
+
 @router.get(
     '/request/{request_url:path}',
     summary = 'データ放送ブラウザ HTTP (GET) リクエストプロキシ API',
@@ -90,6 +166,9 @@ async def BMLBrowserRequestGETProxyAPI(
     Web ブラウザからの HTTP リクエストには CORS の制限があるため、この API を経由してリクエストを送信する。<br>
     web-bml のネット接続機能専用の API で、web-bml 以外からは利用されない。
     """
+
+    # ブラウザの直接遷移や iframe 埋め込みによるアクセスを拒否する
+    RejectBrowserNavigationRequest(request)
 
     # URLが HTTP または HTTPS URL かのバリデーション
     if not (request_url.startswith("http://") or request_url.startswith("https://")):
@@ -139,20 +218,7 @@ async def BMLBrowserRequestGETProxyAPI(
                 detail = f'Failed to request: {ex}',
             )
 
-    allowed_response_headers = [
-        'accept-ranges',
-        'authentication-info',
-        'last-modified',
-        'pragma',
-        'date',
-        'cache-control',
-        'age',
-        'expire',
-        'content-language',
-        'content-location',
-        'content-type',
-    ]
-    response_headers = {key: value for key, value in response.headers.items() if key.lower() in allowed_response_headers}
+    response_headers = BuildProxyResponseHeaders(response.headers)
 
     # レスポンスボディは読み込み済みなので、ステータスコードとともにそのまま返す
     ## データ放送ブラウザはステータスコードを見てコンテンツの動作を分岐するため、送信先のステータスコードを維持する
@@ -194,6 +260,9 @@ async def BMLBrowserRequestPOSTProxyAPI(
     Denbun は仕様書いわく「電文」のことらしく、データ放送ブラウザからの x-www-form-urlencoded 形式の値のキー名は Denbun で固定されている。<br>
     ARIB TR-B14 の規定により、リクエストボディは「Denbun=」と、EUC-JP (C プロファイルでは Shift_JIS) の文字列をパーセントエンコードした値だけで構成される。
     """
+
+    # ブラウザの直接遷移や iframe 埋め込みによるアクセスを拒否する
+    RejectBrowserNavigationRequest(request)
 
     # URLが HTTP または HTTPS URL かのバリデーション
     if not (request_url.startswith("http://") or request_url.startswith("https://")):
@@ -254,20 +323,7 @@ async def BMLBrowserRequestPOSTProxyAPI(
                 detail = f'Failed to request: {ex}',
             )
 
-    allowed_response_headers = [
-        'accept-ranges',
-        'authentication-info',
-        'last-modified',
-        'pragma',
-        'date',
-        'cache-control',
-        'age',
-        'expire',
-        'content-language',
-        'content-location',
-        'content-type',
-    ]
-    response_headers = {key: value for key, value in response.headers.items() if key.lower() in allowed_response_headers}
+    response_headers = BuildProxyResponseHeaders(response.headers)
 
     # レスポンスボディは読み込み済みなので、ステータスコードとともにそのまま返す
     ## データ放送ブラウザはステータスコードを見てコンテンツの動作を分岐するため、送信先のステータスコードを維持する
