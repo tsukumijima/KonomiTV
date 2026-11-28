@@ -57,9 +57,14 @@ class OAuthCallbackResponse(HTMLResponse):
             json.dumps(self.redirect_to, ensure_ascii=False).replace('<', '\\u003C').replace('>', '\\u003E')
         )
 
+        # リダイレクト先 URL は http または https の絶対 URL に限定する
+        ## javascript: スキームなどを受け入れると、location.href への代入時に KonomiTV オリジン上で任意スクリプトが実行される
+        redirect_url = urlsplit(self.redirect_to)
+        if redirect_url.scheme not in ('http', 'https') or redirect_url.netloc == '':
+            raise ValueError(f'redirect_to must be an http or https URL: {self.redirect_to}')
+
         # ポップアップへ postMessage する際の送信先オリジンをリダイレクト先 URL から導出する
         ## 以前は '*' を指定しており、任意のオリジンへコールバック情報を渡しうる状態だった
-        redirect_url = urlsplit(self.redirect_to)
         target_origin = f'{redirect_url.scheme}://{redirect_url.netloc}'
         target_origin_json = json.dumps(target_origin)
 
@@ -82,8 +87,10 @@ class OAuthCallbackResponse(HTMLResponse):
                     } else {
                         const callbackData = $callback_data$;
                         const redirectURL = new URL($redirect_to$);
-                        redirectURL.hash = new URLSearchParams(callbackData).toString();
-                        location.href = redirectURL.toString();
+                        if (redirectURL.protocol === 'http:' || redirectURL.protocol === 'https:') {
+                            redirectURL.hash = new URLSearchParams(callbackData).toString();
+                            location.href = redirectURL.toString();
+                        }
                     }
                 };
             </script>
