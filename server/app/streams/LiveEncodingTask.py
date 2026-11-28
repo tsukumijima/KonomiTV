@@ -904,10 +904,13 @@ class LiveEncodingTask:
                 # ほとんどがチューナー不足によるものなので、ステータス詳細でもそのように表示する
                 # 成功時は tuner.close() するか予約などに割り込まれるまで起動しつづけるので注意
                 if is_tuner_opened is False:
-                    self.live_stream.setStatus('Offline', 'チューナーの起動に失敗しました。空きチューナーが不足していると考えられます。(E-02E)')
+                    # Offline へ遷移する前にチューナーを閉じて参照を外す
+                    ## 先に Offline へ遷移すると、close() の待機中に同じ配信へ再接続した新タスクが解放中のチューナーを再利用して壊れるため
+                    tuner_to_close = self.live_stream.tuner
+                    if await tuner_to_close.close(self.live_stream.live_stream_id) is True and self.live_stream.tuner is tuner_to_close:
+                        self.live_stream.tuner = None
 
-                    # チューナーを閉じる
-                    await self.live_stream.tuner.close(self.live_stream.live_stream_id)
+                    self.live_stream.setStatus('Offline', 'チューナーの起動に失敗しました。空きチューナーが不足していると考えられます。(E-02E)')
 
                     # すべての視聴中クライアントのライブストリームへの接続を切断する
                     self.live_stream.disconnectAll()
@@ -942,10 +945,13 @@ class LiveEncodingTask:
 
                 # チューナーへの接続に失敗した
                 if reader is None:
-                    self.live_stream.setStatus('Offline', 'チューナーへの接続に失敗しました。チューナー側に何らかの問題があるかもしれません。(E-03E)')
+                    # Offline へ遷移する前にチューナーを閉じて参照を外す
+                    ## 先に Offline へ遷移すると、close() の待機中に同じ配信へ再接続した新タスクが解放中のチューナーを再利用して壊れるため
+                    tuner_to_close = self.live_stream.tuner
+                    if await tuner_to_close.close(self.live_stream.live_stream_id) is True and self.live_stream.tuner is tuner_to_close:
+                        self.live_stream.tuner = None
 
-                    # チューナーを閉じる
-                    await self.live_stream.tuner.close(self.live_stream.live_stream_id)
+                    self.live_stream.setStatus('Offline', 'チューナーへの接続に失敗しました。チューナー側に何らかの問題があるかもしれません。(E-03E)')
 
                     # すべての視聴中クライアントのライブストリームへの接続を切断する
                     self.live_stream.disconnectAll()
@@ -1608,6 +1614,13 @@ class LiveEncodingTask:
             # 最大再起動回数を使い果たしたので、Offline にする
             else:
 
+                # Offline へ遷移する前にチューナーを終了して参照を外す (EDCB バックエンドのみ)
+                ## 先に Offline へ遷移すると、close() の待機中に同じ配信へ再接続した新タスクが解放中のチューナーを再利用する恐れがあるため
+                if BACKEND_TYPE == 'EDCB' and self.live_stream.tuner is not None:
+                    tuner_to_close = self.live_stream.tuner
+                    if await tuner_to_close.close(self.live_stream.live_stream_id) is True and self.live_stream.tuner is tuner_to_close:
+                        self.live_stream.tuner = None
+
                 # Offline に設定
                 if program_present is None or program_present.is_free is True:
                     # 無料番組
@@ -1615,12 +1628,6 @@ class LiveEncodingTask:
                 else:
                     # 有料番組（契約されていないことが原因の可能性が高いため、そのように表示する）
                     self.live_stream.setStatus('Offline', 'ライブストリームの再起動に失敗しました。契約されていないため視聴できません。(E-17)')
-
-                # チューナーを終了する (EDCB バックエンドのみ)
-                ## tuner.close() した時点でそのチューナーインスタンスは意味をなさなくなるので、LiveStream インスタンスのプロパティからも削除する
-                if BACKEND_TYPE == 'EDCB' and self.live_stream.tuner is not None:
-                    if await self.live_stream.tuner.close(self.live_stream.live_stream_id) is True:
-                        self.live_stream.tuner = None
 
         # 通常終了
         else:
@@ -1637,7 +1644,8 @@ class LiveEncodingTask:
 
                 # チューナーを終了する（まだ制御をこのライブストリームが保持している場合のみ）
                 ## tuner.close() した時点でそのチューナーインスタンスは意味をなさなくなるので、LiveStream インスタンスのプロパティからも削除する
-                if await self.live_stream.tuner.close(self.live_stream.live_stream_id) is True:
+                tuner_to_close = self.live_stream.tuner
+                if await tuner_to_close.close(self.live_stream.live_stream_id) is True and self.live_stream.tuner is tuner_to_close:
                     self.live_stream.tuner = None
 
         # 強制的にガベージコレクションを実行する
