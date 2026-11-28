@@ -1,7 +1,8 @@
 
 import base64
 import json
-from typing import Annotated, Any, cast
+from typing import Annotated
+from urllib.parse import urlsplit
 
 import httpx2 as httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -107,6 +108,20 @@ async def NiconicoAuthCallbackAPI(
     ニコニコの OAuth 認証のコールバックを受け取り、ログイン中のユーザーアカウントとニコニコアカウントを紐づける。
     """
 
+    # OAuth 連携元のクライアント URL が http または https の絶対 URL かを検証する
+    ## javascript: スキームなどを受け入れると、コールバック画面のリダイレクト処理で任意スクリプトが実行される
+    ## 不正な IPv6 ブラケット等で urlsplit() が ValueError を送出した場合も不正な URL として拒否する
+    try:
+        parsed_client_url = urlsplit(client)
+    except ValueError:
+        parsed_client_url = None
+    if parsed_client_url is None or parsed_client_url.scheme not in ('http', 'https') or parsed_client_url.netloc == '':
+        logging.error(f'[NiconicoRouter][NiconicoAuthCallbackAPI] Client URL must be http or https URL: {client}')
+        raise HTTPException(
+            status_code = status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail = 'Client URL must be http or https URL',
+        )
+
     # スマホ・タブレット向けのリダイレクト先 URL を生成
     redirect_url = f'{client.rstrip("/")}/settings/jikkyo'
 
@@ -139,7 +154,7 @@ async def NiconicoAuthCallbackAPI(
     except HTTPException as ex:
         return OAuthCallbackResponse(
             status_code = ex.status_code,
-            detail = cast(Any, ex).message,
+            detail = str(ex.detail),
             redirect_to = redirect_url,
         )
 
