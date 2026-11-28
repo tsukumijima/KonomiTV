@@ -130,7 +130,7 @@ def main(
     ## ここでロードしたサーバー設定データが Config() で参照される
     ## config.yaml が配置されていなかったりバリデーションエラーが発生した際は、
     ## LoadConfig() 内でエラーログを出力した後、sys.exit(1) でサーバーが終了される
-    CONFIG = LoadConfig()
+    CONFIG = LoadConfig(wait_for_edcb=IsRunningAsWindowsService())
 
     # ***** KonomiTV サーバーを起動 *****
 
