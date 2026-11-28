@@ -3592,9 +3592,9 @@ mitt@^3.0.1:
   version "0.0.1"
   resolved "https://codeload.github.com/tsukumijima/mpeg2toh264/tar.gz/9cde78d90944cab1f678d54ea28cee0becb4ef55"
 
-"mpegts.js@github:tsukumijima/mpegts.js#9f6c3dbb661754f0d3e7b42949fbcf698883d480":
+"mpegts.js@github:tsukumijima/mpegts.js#3506fc236edfc0c507db190de7a592668dc45018":
   version "1.8.2"
-  resolved "https://codeload.github.com/tsukumijima/mpegts.js/tar.gz/9f6c3dbb661754f0d3e7b42949fbcf698883d480"
+  resolved "https://codeload.github.com/tsukumijima/mpegts.js/tar.gz/3506fc236edfc0c507db190de7a592668dc45018"
   dependencies:
     es6-promise "^4.2.8"
     events "^3.3.0"
