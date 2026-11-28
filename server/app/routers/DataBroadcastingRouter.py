@@ -4,9 +4,13 @@ import ipaddress
 import re
 import socket
 import time
-from typing import Annotated
+from collections.abc import Mapping
+from typing import Annotated, Any
 
-import httpx2 as httpx
+import aiohttp
+import yarl
+from aiohttp.abc import ResolveResult
+from aiohttp.resolver import ThreadedResolver
 from fastapi import APIRouter, HTTPException, Path, Query, Request, status
 from fastapi.responses import Response
 from ping3 import ping
@@ -70,34 +74,75 @@ async def ResolveHost(host: str, family: socket.AddressFamily = socket.AF_UNSPEC
     return [ipaddress.ip_address(address_info[4][0]) for address_info in address_infos]
 
 
-async def RejectNonGlobalDestination(request: httpx.Request) -> None:
+class GlobalOnlyResolver(ThreadedResolver):
     """
-    データ放送ブラウザ向けのプロキシが送信するリクエストの送信先を検証する、httpx のリクエストのイベントフック。
+    名前解決したすべての IP アドレスがグローバル IP であることを検証する aiohttp のリゾルバ。
     データ放送の双方向コンテンツの送信先は放送局のインターネット上のサーバーであるため、
-    ループバック・プライベート・リンクローカルなど、インターネット上にないアドレスへのリクエストを拒否する。
-    イベントフックはリダイレクト先へのリクエストでも呼び出されるため、リダイレクト先も同様に検証される。
+    ループバック・プライベート・リンクローカルなどインターネット上にないアドレスへの接続を拒否する。
+    """
+
+    async def resolve(
+        self,
+        host: str,
+        port: int = 0,
+        family: socket.AddressFamily = socket.AF_INET,
+    ) -> list[ResolveResult]:
+        """
+        ホスト名を名前解決し、解決されたすべての IP アドレスがグローバル IP であることを検証する。
+
+        Args:
+            host (str): 接続先のホスト名
+            port (int): 接続先のポート番号
+            family (socket.AddressFamily): 取得するアドレスファミリー
+
+        Returns:
+            list[ResolveResult]: 検証済みの解決結果リスト
+
+        Raises:
+            HTTPException: 送信先がインターネット上にないアドレスに解決された場合
+            socket.gaierror: 名前解決に失敗した場合、またはアドレスが1件も得られなかった場合
+        """
+
+        resolved_hosts = await super().resolve(host, port, family)
+        if len(resolved_hosts) == 0:
+            raise socket.gaierror(f'No IP addresses resolved for host: {host}')
+
+        # 解決されたアドレスが1つでもインターネット上にないアドレスであれば接続を拒否する
+        for resolved_host in resolved_hosts:
+            if ipaddress.ip_address(resolved_host['host']).is_global is False:
+                logging.error(f'[DataBroadcastingRouter][GlobalOnlyResolver] Request URL must not point to a non-global address: {host}:{port} ({resolved_host["host"]})')
+                raise HTTPException(
+                    status_code = status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail = 'Request URL must not point to a non-global address',
+                )
+        return resolved_hosts
+
+
+def CreateGlobalOnlySocket(
+    addr_info: tuple[int | socket.AddressFamily, int | socket.SocketKind, int, str, tuple[Any, ...]],
+) -> socket.socket:
+    """
+    実接続先がグローバル IP アドレスの場合だけ TCP ソケットを生成する aiohttp.TCPConnector 向けのソケットファクトリ。
+    IP リテラル指定では aiohttp がリゾルバを呼ばずに直接接続するため、ソケット生成直前でもグローバル IP であることを検証する。
 
     Args:
-        request (httpx.Request): 送信するリクエスト
+        addr_info (tuple[int | socket.AddressFamily, int | socket.SocketKind, int, str, tuple[Any, ...]]): getaddrinfo() 形式の接続先情報
+
+    Returns:
+        socket.socket: 生成した TCP ソケット
 
     Raises:
-        HTTPException: 送信先がインターネット上にないアドレスに解決された場合
+        HTTPException: 接続先がインターネット上にないアドレスの場合
     """
 
-    try:
-        addresses = await ResolveHost(request.url.host)
-    except socket.gaierror:
-        # 名前解決に失敗した場合は、httpx の接続処理で発生する接続エラーとして扱う
-        return
-
-    # 名前解決で得られたアドレスが1つでもインターネット上にないアドレスであれば、リクエストを拒否する
-    for address in addresses:
-        if address.is_global is False:
-            logging.error(f'[DataBroadcastingRouter][RejectNonGlobalDestination] Request URL must not point to a non-global address: {request.url} ({address})')
-            raise HTTPException(
-                status_code = status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail = 'Request URL must not point to a non-global address',
-            )
+    family, sock_type, proto, _, sockaddr = addr_info
+    if ipaddress.ip_address(sockaddr[0]).is_global is False:
+        logging.error(f'[DataBroadcastingRouter][CreateGlobalOnlySocket] Request URL must not point to a non-global address: {sockaddr[0]}')
+        raise HTTPException(
+            status_code = status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail = 'Request URL must not point to a non-global address',
+        )
+    return socket.socket(family=family, type=sock_type, proto=proto)
 
 
 def RejectBrowserNavigationRequest(request: Request) -> None:
@@ -128,23 +173,61 @@ def RejectBrowserNavigationRequest(request: Request) -> None:
         )
 
 
-def BuildProxyResponseHeaders(upstream_headers: httpx.Headers) -> dict[str, str]:
+def BuildProxyTargetURL(request_url: str, raw_query: str) -> yarl.URL:
+    """
+    プロキシ対象の URL と生のクエリ文字列から、クエリのパーセントエンコードを保持した yarl.URL を組み立てる。
+    aiohttp へ生の文字列 URL を渡すと yarl が %2F 等を再正規化して署名付き URL が壊れるため、
+    クエリ文字列が存在する場合は encoded=True で元のエンコードを保ったまま結合する。
+
+    Args:
+        request_url (str): パスパラメーターから受け取ったリクエスト URL
+        raw_query (str): 元のリクエストの生のクエリ文字列
+
+    Returns:
+        yarl.URL: 送信先として使用する yarl.URL
+
+    Raises:
+        HTTPException: URL 構文が不正な場合
+    """
+
+    try:
+        encoded_base_url = yarl.URL(request_url)
+        if raw_query:
+            return yarl.URL(f'{encoded_base_url}?{raw_query}', encoded=True)
+        return encoded_base_url
+    except ValueError:
+        logging.error(f'[DataBroadcastingRouter][BuildProxyTargetURL] Invalid request URL: {request_url}')
+        raise HTTPException(
+            status_code = status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail = 'Request URL must be http or https URL',
+        )
+
+
+def BuildProxyResponseHeaders(upstream_headers: Mapping[str, str]) -> dict[str, str]:
     """
     上流サーバーのレスポンスヘッダーから転送許可済みのヘッダーだけを抽出し、
     ブラウザで直接開かれた際のスクリプト実行と同一オリジン権限を遮断するセキュリティヘッダーを付与する。
 
     Args:
-        upstream_headers (httpx.Headers): 上流サーバーから返却されたレスポンスヘッダー
+        upstream_headers (Mapping[str, str]): 上流サーバーから返却されたレスポンスヘッダー
 
     Returns:
         dict[str, str]: クライアントへ返すレスポンスヘッダー
     """
 
     # データ放送ブラウザの動作に必要な上流ヘッダーだけを転送対象として抽出する
+    ## aiohttp は同名の複数ヘッダーを個別の項目として返すため、カンマ結合してすべての指示を保持する
     response_headers: dict[str, str] = {}
+    seen_header_keys: dict[str, str] = {}
     for key, value in upstream_headers.items():
-        if key.lower() in ALLOWED_PROXY_RESPONSE_HEADERS:
-            response_headers[key] = value
+        lower_key = key.lower()
+        if lower_key in ALLOWED_PROXY_RESPONSE_HEADERS:
+            if lower_key in seen_header_keys:
+                canonical_key = seen_header_keys[lower_key]
+                response_headers[canonical_key] = f'{response_headers[canonical_key]}, {value}'
+            else:
+                seen_header_keys[lower_key] = key
+                response_headers[key] = value
 
     # 仮にブラウザで直接レスポンスが開かれた場合でも同一オリジン上でスクリプトが動作しないようサンドボックス化する
     response_headers['Content-Security-Policy'] = 'sandbox'
@@ -178,11 +261,10 @@ async def BMLBrowserRequestGETProxyAPI(
             detail = 'Request URL must be http or https URL',
         )
 
-    # パスパラメータにはクエリ文字列が含まれないため、リクエスト URL のクエリ文字列を付け直す
-    if request.url.query:
-        request_url = f'{request_url}?{request.url.query}'
+    # パスパラメータにはクエリ文字列が含まれないため、元のパーセントエンコードを保ったままクエリ文字列を付け直す
+    target_url = BuildProxyTargetURL(request_url, request.url.query)
 
-    logging.debug(f'Request URL: {request_url}')
+    logging.debug(f'Request URL: {target_url}')
 
     headers = {
         'Accept': '*/*',
@@ -194,20 +276,32 @@ async def BMLBrowserRequestGETProxyAPI(
         if key.lower() in allowed_request_headers:
             headers[key] = value
 
-    # タイムアウトはデータ放送の動作を壊さないようにあえて設定しない
+    # 全体の合計時間の上限は設けず、接続確立と受信の無応答だけ従来の httpx 既定と同じ 5 秒でタイムアウトさせる
     # さらにデータ放送からアクセスされるサイトは HTTPS の場合でも証明書が切れていることが日常茶飯事なので、証明書の検証を行わない
     ## 正確には放送波経由で古い規格の HTTPS 証明書が降ってきているらしいが、どのみち実装困難なので証明書の状態は無視する
-    # 送信先 (リダイレクト先を含む) がインターネット上にないアドレスであれば、イベントフックでリクエストを拒否する
-    async with httpx.AsyncClient(
+    # 接続先 (リダイレクト先を含む) は GlobalOnlyResolver と CreateGlobalOnlySocket で検証したグローバル IP だけへ接続する
+    async with aiohttp.ClientSession(
+        connector = aiohttp.TCPConnector(
+            ssl = False,
+            use_dns_cache = False,
+            resolver = GlobalOnlyResolver(),
+            socket_factory = CreateGlobalOnlySocket,
+        ),
         headers = {**API_REQUEST_HEADERS, **headers},
-        follow_redirects = True,
-        verify = False,
-        event_hooks = {'request': [RejectNonGlobalDestination]},
-    ) as client:
+        requote_redirect_url = False,
+        timeout = aiohttp.ClientTimeout(total=None, sock_connect=5.0, sock_read=5.0),
+    ) as session:
         try:
-            response = await client.get(request_url)
+            async with session.get(target_url) as response:
+                # レスポンスボディはセッションを閉じる前に読み込み、送信先のステータスコードを維持して返す
+                ## データ放送ブラウザはステータスコードを見てコンテンツの動作を分岐するため、送信先のステータスコードを維持する
+                return Response(
+                    content = await response.read(),
+                    status_code = response.status,
+                    headers = BuildProxyResponseHeaders(response.headers),
+                )
         except HTTPException:
-            # イベントフックで送信先が拒否された場合は、そのままエラーを返す
+            # 送信先が非グローバルアドレスとして拒否された場合は、そのままエラーを返す
             raise
         except Exception as ex:
             # リクエスト中に例外が発生した場合は、エラーメッセージをログに出力して 500 エラーを返す
@@ -217,12 +311,6 @@ async def BMLBrowserRequestGETProxyAPI(
                 status_code = status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail = f'Failed to request: {ex}',
             )
-
-    response_headers = BuildProxyResponseHeaders(response.headers)
-
-    # レスポンスボディは読み込み済みなので、ステータスコードとともにそのまま返す
-    ## データ放送ブラウザはステータスコードを見てコンテンツの動作を分岐するため、送信先のステータスコードを維持する
-    return Response(content=response.content, status_code=response.status_code, headers=response_headers)
 
 
 @router.post(
@@ -286,33 +374,43 @@ async def BMLBrowserRequestPOSTProxyAPI(
             detail = 'Request body must be a percent-encoded Denbun parameter',
         )
 
-    # パスパラメータにはクエリ文字列が含まれないため、リクエスト URL のクエリ文字列を付け直す
-    if request.url.query:
-        request_url = f'{request_url}?{request.url.query}'
+    # パスパラメータにはクエリ文字列が含まれないため、元のパーセントエンコードを保ったままクエリ文字列を付け直す
+    target_url = BuildProxyTargetURL(request_url, request.url.query)
 
-    logging.debug(f'Request URL: {request_url}')
+    logging.debug(f'Request URL: {target_url}')
     logging.debug(f'Request body: {body!r}')
 
-    headers = {
-        'Accept': '*/*',
-        'Pragma': 'no-cache',
-        'Content-Type': 'application/x-www-form-urlencoded',
-    }
-
-    # タイムアウトはデータ放送の動作を壊さないようにあえて設定しない
+    # 全体の合計時間の上限は設けず、接続確立と受信の無応答だけ従来の httpx 既定と同じ 5 秒でタイムアウトさせる
     # さらにデータ放送からアクセスされるサイトは HTTPS の場合でも証明書が切れていることが日常茶飯事なので、証明書の検証を行わない
     ## 正確には放送波経由で古い規格の HTTPS 証明書が降ってきているらしいが、どのみち実装困難なので証明書の状態は無視する
-    # 送信先 (リダイレクト先を含む) がインターネット上にないアドレスであれば、イベントフックでリクエストを拒否する
-    async with httpx.AsyncClient(
-        headers = {**API_REQUEST_HEADERS, **headers},
-        follow_redirects = True,
-        verify = False,
-        event_hooks = {'request': [RejectNonGlobalDestination]},
-    ) as client:
+    # 接続先 (リダイレクト先を含む) は GlobalOnlyResolver と CreateGlobalOnlySocket で検証したグローバル IP だけへ接続する
+    async with aiohttp.ClientSession(
+        connector = aiohttp.TCPConnector(
+            ssl = False,
+            use_dns_cache = False,
+            resolver = GlobalOnlyResolver(),
+            socket_factory = CreateGlobalOnlySocket,
+        ),
+        headers = {
+            **API_REQUEST_HEADERS,
+            'Accept': '*/*',
+            'Pragma': 'no-cache',
+            'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        requote_redirect_url = False,
+        timeout = aiohttp.ClientTimeout(total=None, sock_connect=5.0, sock_read=5.0),
+    ) as session:
         try:
-            response = await client.post(request_url, content=body)
+            async with session.post(target_url, data=body) as response:
+                # レスポンスボディはセッションを閉じる前に読み込み、送信先のステータスコードを維持して返す
+                ## データ放送ブラウザはステータスコードを見てコンテンツの動作を分岐するため、送信先のステータスコードを維持する
+                return Response(
+                    content = await response.read(),
+                    status_code = response.status,
+                    headers = BuildProxyResponseHeaders(response.headers),
+                )
         except HTTPException:
-            # イベントフックで送信先が拒否された場合は、そのままエラーを返す
+            # 送信先が非グローバルアドレスとして拒否された場合は、そのままエラーを返す
             raise
         except Exception as ex:
             # リクエスト中に例外が発生した場合は、エラーメッセージをログに出力して 500 エラーを返す
@@ -322,12 +420,6 @@ async def BMLBrowserRequestPOSTProxyAPI(
                 status_code = status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail = f'Failed to request: {ex}',
             )
-
-    response_headers = BuildProxyResponseHeaders(response.headers)
-
-    # レスポンスボディは読み込み済みなので、ステータスコードとともにそのまま返す
-    ## データ放送ブラウザはステータスコードを見てコンテンツの動作を分岐するため、送信先のステータスコードを維持する
-    return Response(content=response.content, status_code=response.status_code, headers=response_headers)
 
 
 @router.get(
