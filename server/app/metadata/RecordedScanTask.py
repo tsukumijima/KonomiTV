@@ -2047,6 +2047,14 @@ class RecordedScanTask:
                         current_modified = datetime.fromtimestamp(stat.st_mtime, tz=JST)
                         current_size = stat.st_size
 
+                        # 変更通知を取りこぼした場合も、完了確認で検出したサイズと更新日時を次回の比較に反映する
+                        ## 古いサイズのままではサイズ一致条件を永久に満たせず、録画完了として検知されなくなるため
+                        ## 変化を検出した回は完了扱いにせず、次回チェック時に同じサイズで更新が止まっていることを確認する
+                        if current_size != recording_info.file_size:
+                            recording_info.file_size = current_size
+                            recording_info.last_modified = current_modified
+                            continue
+
                         # RECORDING_COMPLETE_SECONDS 秒以上更新がなく、かつファイルサイズが変化していない場合は録画完了と判断
                         if ((now - current_modified).total_seconds() >= self.RECORDING_COMPLETE_SECONDS and
                             current_size == recording_info.file_size):
