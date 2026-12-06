@@ -267,17 +267,15 @@ router.beforeResolve((to, from, next) => {
 });
 
 // 録画番組の再生画面から「戻る」で直前の一覧 (検索の絞り込み・ページ・並び順を含む) に戻れるよう、
-// 最後に表示した録画番組の一覧ページの URL をタブごとに (SessionStorage に) 保存しておく
-const LAST_VIDEO_LIST_STORAGE_KEY = 'KonomiTV-LastVideoListPath';  // Watch/Header.vue で読み出す
+// 最後に表示した録画番組の一覧ページの URL を保持する (Watch/Header.vue で参照する)
+// ページを再読み込みすると初期値の /videos/ に戻るが、一覧から再生画面へ移る通常の操作では必ず保持されている
+export let last_video_list_path = '/videos/';
 router.afterEach((to) => {
+    // 録画番組の一覧・検索・番組一覧と、マイリスト・視聴履歴を表示したときだけ保持する
     const is_video_list = (to.path.startsWith('/videos') && !to.path.startsWith('/videos/watch')) ||
         to.path.startsWith('/mylist') || to.path.startsWith('/watched-history');
     if (is_video_list) {
-        try {
-            sessionStorage.setItem(LAST_VIDEO_LIST_STORAGE_KEY, to.fullPath);
-        } catch {
-            // ストレージが使えない環境では何もしない
-        }
+        last_video_list_path = to.fullPath;
     }
 });
 

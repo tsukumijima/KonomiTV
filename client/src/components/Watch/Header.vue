@@ -25,6 +25,7 @@ import { defineComponent, PropType } from 'vue';
 
 import type { Dayjs } from 'dayjs';
 
+import { last_video_list_path } from '@/router';
 import useChannelsStore from '@/stores/ChannelsStore';
 import usePlayerStore from '@/stores/PlayerStore';
 import useSettingsStore from '@/stores/SettingsStore';
@@ -60,13 +61,10 @@ export default defineComponent({
 
         // 「戻る」の行き先: 録画再生時は最後に表示していた録画番組の一覧 (絞り込み・ページを維持) に戻る
         back_path(): string {
-            if (this.playback_mode === 'Live') return '/tv/';
-            try {
-                // router/index.ts で保存した、最後に表示した録画番組の一覧の URL
-                return sessionStorage.getItem('KonomiTV-LastVideoListPath') ?? '/videos/';
-            } catch {
-                return '/videos/';
+            if (this.playback_mode === 'Live') {
+                return '/tv/';
             }
+            return last_video_list_path;
         },
 
         // 元の放送時刻を表示すべきかどうか
