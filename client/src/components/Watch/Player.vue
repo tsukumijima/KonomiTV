@@ -93,10 +93,9 @@ const handleSettingCoverClick = () => {
         }
         .dplayer-danmaku {
             max-width: 100%;
-            max-height: calc(100% - var(--comment-area-vertical-margin, 0px));
-            aspect-ratio: var(--comment-area-aspect-ratio, 16 / 9);
-            transition: max-height 0.5s cubic-bezier(0.42, 0.19, 0.53, 0.87), aspect-ratio 0.5s cubic-bezier(0.42, 0.19, 0.53, 0.87);
-            will-change: aspect-ratio;
+            // コントロール表示時に番組名などを避けてコメント描画領域を狭める処理を無効化し、常に映像と同じ範囲に描画する
+            max-height: 100% !important;
+            aspect-ratio: 16 / 9 !important;
             overflow: hidden;
         }
         .dplayer-bml-browser {
