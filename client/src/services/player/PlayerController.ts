@@ -12,6 +12,7 @@ import APIClient from '@/services/APIClient';
 import OfflineVideos from '@/services/OfflineVideos';
 import CustomBufferController from '@/services/player/CustomBufferController';
 import CaptureManager from '@/services/player/managers/CaptureManager';
+import CommentAreaManager from '@/services/player/managers/CommentAreaManager';
 import DocumentPiPManager from '@/services/player/managers/DocumentPiPManager';
 import KeyboardShortcutManager from '@/services/player/managers/KeyboardShortcutManager';
 import LiveCommentManager from '@/services/player/managers/LiveCommentManager';
@@ -1215,6 +1216,7 @@ class PlayerController {
             this.player_managers = [
                 new LiveEventManager(this.player),
                 new LiveCommentManager(this.player),
+                new CommentAreaManager(this.player),
                 new LiveDataBroadcastingManager(this.player),
                 new CaptureManager(this.player, this.playback_mode),
                 new DocumentPiPManager(this.player, this.playback_mode),
@@ -1228,6 +1230,7 @@ class PlayerController {
                 new DocumentPiPManager(this.player, this.playback_mode),
                 new KeyboardShortcutManager(this.player, this.playback_mode),
                 new MediaSessionManager(this.player, this.playback_mode),
+                new CommentAreaManager(this.player),
             ];
         }
 
