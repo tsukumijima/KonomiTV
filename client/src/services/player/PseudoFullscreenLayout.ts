@@ -75,6 +75,13 @@ export function CreatePseudoFullscreenLayout(container: HTMLElement): () => void
     // iPhone のデスクトップ表示も、iOS のタッチ環境なら回転対象に含める。
     const isiOSPhone = () => IsIOSFullscreenDevice(navigator.userAgent, navigator.platform,
         navigator.maxTouchPoints, CSS.supports('-webkit-touch-callout', 'none'));
+    // 画面の向きのロックがオフの iPhone を横向きにすると、Safari はアドレスバーを表示したままになり全画面にならない
+    // ロックの状態は取得できないため、疑似全画面中に表示領域が横長になったことで判断し、ロックをオンにするよう 1 回だけ案内する
+    // ホーム画面に追加したアプリとして開いている場合はアドレスバーが無く、横向きでも全画面で表示できるため案内しない
+    const isStandalone = window.matchMedia('(display-mode: standalone)').matches ||
+        (navigator as Navigator & {standalone?: boolean}).standalone === true;
+    const isPhoneScreen = Math.min(screen.width, screen.height) < 600;
+    let isRotationLockNoticeDispatched = false;
     const update = () => {
         frame = null;
         const viewport = window.visualViewport;
@@ -95,6 +102,10 @@ export function CreatePseudoFullscreenLayout(container: HTMLElement): () => void
         container.style.setProperty('transform-origin', 'top left', 'important');
         container.setAttribute('data-pseudo-rotated', String(geometry.rotated));
         for (const range of ranges) range.input.hidden = !geometry.rotated;
+        if (isRotationLockNoticeDispatched === false && isiOSPhone() && isPhoneScreen && isStandalone === false && geometry.rotated === false) {
+            isRotationLockNoticeDispatched = true;
+            container.dispatchEvent(new CustomEvent('KonomiPseudoFullscreenRotationLockRequired', {bubbles: true}));
+        }
     };
     const schedule = () => {
         if (frame === null) frame = requestAnimationFrame(update);

@@ -2012,8 +2012,14 @@ class PlayerController {
             const volume = Number(event.detail);
             if (Number.isFinite(volume)) player.volume(Math.max(0, Math.min(volume, 1)));
         };
+        // 画面の向きのロックがオフで横向きにされ、Safari のアドレスバーが表示されて全画面にならないときに案内する
+        const pseudo_rotation_lock_handler = () => {
+            if (!player_store.is_pseudo_fullscreen) return;
+            player.notice('全画面で表示するには、コントロールセンターで画面の向きのロックをオンにして、縦向きのまま全画面ボタンを押してください。', 8000);
+        };
         document.addEventListener('KonomiPseudoFullscreenSeek', pseudo_seek_handler);
         document.addEventListener('KonomiPseudoFullscreenVolume', pseudo_volume_handler);
+        document.addEventListener('KonomiPseudoFullscreenRotationLockRequired', pseudo_rotation_lock_handler);
         document.addEventListener('fullscreenchange', fullscreen_handler);
         document.addEventListener('webkitfullscreenchange', fullscreen_handler);
         document.addEventListener('keydown', escape_handler);
@@ -2023,6 +2029,7 @@ class PlayerController {
             document.removeEventListener('keydown', escape_handler);
             document.removeEventListener('KonomiPseudoFullscreenSeek', pseudo_seek_handler);
             document.removeEventListener('KonomiPseudoFullscreenVolume', pseudo_volume_handler);
+            document.removeEventListener('KonomiPseudoFullscreenRotationLockRequired', pseudo_rotation_lock_handler);
         };
     }
 
