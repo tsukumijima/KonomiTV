@@ -1,6 +1,6 @@
 <template>
     <header class="watch-header" :class="{'watch-header--video': playback_mode === 'Video'}">
-        <router-link class="watch-header__back-icon" v-ripple :to="playback_mode === 'Live' ? '/tv/' : '/videos/'">
+        <router-link class="watch-header__back-icon" v-ripple :to="back_path">
             <Icon icon="fluent:chevron-left-12-filled" width="21px" />
         </router-link>
         <img class="watch-header__broadcaster" v-if="playback_mode === 'Live'"
@@ -57,6 +57,17 @@ export default defineComponent({
     },
     computed: {
         ...mapStores(useChannelsStore, usePlayerStore, useSettingsStore),
+
+        // 「戻る」の行き先: 録画再生時は最後に表示していた録画番組の一覧 (絞り込み・ページを維持) に戻る
+        back_path(): string {
+            if (this.playback_mode === 'Live') return '/tv/';
+            try {
+                // router/index.ts で保存した、最後に表示した録画番組の一覧の URL
+                return sessionStorage.getItem('KonomiTV-LastVideoListPath') ?? '/videos/';
+            } catch {
+                return '/videos/';
+            }
+        },
 
         // 元の放送時刻を表示すべきかどうか
         // 録画再生時かつ設定がオンの場合に true
