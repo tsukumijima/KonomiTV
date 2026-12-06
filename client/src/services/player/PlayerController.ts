@@ -13,6 +13,7 @@ import OfflineVideos from '@/services/OfflineVideos';
 import CustomBufferController from '@/services/player/CustomBufferController';
 import CaptureManager from '@/services/player/managers/CaptureManager';
 import CommentAreaManager from '@/services/player/managers/CommentAreaManager';
+import CommentJumpManager from '@/services/player/managers/CommentJumpManager';
 import DocumentPiPManager from '@/services/player/managers/DocumentPiPManager';
 import KeyboardShortcutManager from '@/services/player/managers/KeyboardShortcutManager';
 import LiveCommentManager from '@/services/player/managers/LiveCommentManager';
@@ -80,6 +81,9 @@ class PlayerController {
 
     // それぞれの PlayerManager のインスタンスのリスト
     private player_managers: PlayerManager[] = [];
+
+    // ビデオ視聴時に取得した過去ログコメント (CommentJumpManager で勢い波形・ジャンプマーカーの算出に使う)
+    private video_jikkyo_comments: {time: number, text: string}[] | null = null;
 
     // 再生モード (Live: ライブ視聴, Video: ビデオ視聴)
     private readonly playback_mode: 'Live' | 'Video';
@@ -679,6 +683,13 @@ class PlayerController {
                                 })),
                             });
                             options.success(jikkyo_comments.comments);
+                            // コメントの勢い波形・ジャンプマーカー用に保持し、CommentJumpManager が初期化済みなら渡す
+                            this.video_jikkyo_comments = jikkyo_comments.comments.map((comment) => ({time: comment.time, text: comment.text}));
+                            for (const player_manager of this.player_managers) {
+                                if (player_manager instanceof CommentJumpManager) {
+                                    player_manager.setComments(this.video_jikkyo_comments);
+                                }
+                            }
                         }
                         // コメント表示をシーク状態に同期する
                         // ここでシークしておかないと、DPlayer の初期化直後にシークした際にシーク位置より前のコメントが一斉に描画されてしまう
@@ -1231,6 +1242,9 @@ class PlayerController {
                 new KeyboardShortcutManager(this.player, this.playback_mode),
                 new MediaSessionManager(this.player, this.playback_mode),
                 new CommentAreaManager(this.player),
+                new CommentJumpManager(this.player, this.playback_mode,
+                    () => this.video_jikkyo_comments,
+                    () => usePlayerStore().recorded_program.recorded_video.duration),
             ];
         }
 
