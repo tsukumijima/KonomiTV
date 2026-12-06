@@ -100,6 +100,9 @@ class PlayerController {
     // 保持しておかないと disconnect() で ResizeObserver を止められない
     private player_container_resize_observer: ResizeObserver | null = null;
 
+    // 再生の再初期化時に、全画面と Escape のイベントを重複登録しないための後片付け
+    private fullscreen_handler_cleanup: (() => void) | null = null;
+
     // setControlDisplayTimer() で利用するタイマー ID
     // 保持しておかないと clearTimeout() でタイマーを止められない
     private player_control_ui_hide_timer_id: number = 0;
@@ -1893,13 +1896,25 @@ class PlayerController {
     private setupFullscreenHandler(): void {
         assert(this.player !== null);
         const player_store = usePlayerStore();
+        const player = this.player;
+
+        // 再初期化で残ったイベントを解除し、現在のプレイヤーだけを操作する
+        this.fullscreen_handler_cleanup?.();
+
+        // 動画だけをネイティブ全画面へ移すと字幕・コメントが失われるため、
+        // API が使えない場合は既存のプレイヤー DOM 全体を CSS で広げる
+        const enter_pseudo_fullscreen = () => {
+            if (this.player !== player || this.destroying || this.destroyed) return;
+            player_store.is_pseudo_fullscreen = true;
+            player_store.is_fullscreen = true;
+        };
 
         // フルスクリーンにするコンテナ要素 (ページ全体)
         const fullscreen_container = document.body;
 
         // フルスクリーンかどうか
         this.player.fullScreen.isFullScreen = (type?: DPlayerType.FullscreenType) => {
-            return !!(document.fullscreenElement || document.webkitFullscreenElement);
+            return player_store.is_pseudo_fullscreen || !!(document.fullscreenElement || document.webkitFullscreenElement);
         };
 
         // フルスクリーンをリクエスト
@@ -1912,45 +1927,84 @@ class PlayerController {
             }
             // フルスクリーンをリクエスト
             // Safari は webkit のベンダープレフィックスが必要
-            fullscreen_container.requestFullscreen = fullscreen_container.requestFullscreen || fullscreen_container.webkitRequestFullscreen;
-            if (fullscreen_container.requestFullscreen) {
-                fullscreen_container.requestFullscreen();
+            const request_fullscreen = fullscreen_container.requestFullscreen || fullscreen_container.webkitRequestFullscreen;
+            if (request_fullscreen) {
+                // API の存在だけでは利用可否が分からないため、同期例外と拒否も扱う
+                try {
+                    Promise.resolve(request_fullscreen.call(fullscreen_container)).catch(enter_pseudo_fullscreen);
+                } catch {
+                    enter_pseudo_fullscreen();
+                }
             } else {
-                // フルスクリーンがサポートされていない場合はエラーを表示
-                this.player.notice('iPhone Safari は動画のフルスクリーン表示に対応していません。', undefined, undefined, '#FF6F6A');
+                enter_pseudo_fullscreen();
                 return;
             }
             // 画面の向きを横に固定 (Screen Orientation API がサポートされている場合)
-            if (screen.orientation) {
-                screen.orientation.lock('landscape').catch(() => {});
+            if (typeof screen.orientation?.lock === 'function') {
+                try {
+                    screen.orientation.lock('landscape').catch(() => {});
+                } catch {
+                    // 向きの固定が使えない環境でも全画面表示は継続する
+                }
             }
         };
 
         // フルスクリーンをキャンセル
         this.player.fullScreen.cancel = (type?: DPlayerType.FullscreenType) => {
+            // 擬似全画面ではネイティブ API を呼ばず、表示状態だけを戻す
+            if (player_store.is_pseudo_fullscreen) {
+                player_store.is_pseudo_fullscreen = false;
+                player_store.is_fullscreen = !!(document.fullscreenElement || document.webkitFullscreenElement);
+                return;
+            }
             // フルスクリーンを終了
             // Safari は webkit のベンダープレフィックスが必要
-            document.exitFullscreen = document.exitFullscreen || document.webkitExitFullscreen;
-            if (document.exitFullscreen) {
-                document.exitFullscreen();
+            const exit_fullscreen = document.exitFullscreen || document.webkitExitFullscreen;
+            if (exit_fullscreen && (document.fullscreenElement || document.webkitFullscreenElement)) {
+                Promise.resolve(exit_fullscreen.call(document)).catch(() => {});
             }
             // 画面の向きの固定を解除
-            if (screen.orientation) {
+            if (typeof screen.orientation?.unlock === 'function') {
                 screen.orientation.unlock();
             }
         };
 
         // フルスクリーン状態が変化した時のイベントハンドラーを登録
-        // 複数のイベントを重複登録しないよう、あえて onfullscreenchange を使う
+        // document 側で検知することで、全画面終了後も状態を同期する
         const fullscreen_handler = () => {
-            assert(this.player !== null);
-            player_store.is_fullscreen = this.player.fullScreen.isFullScreen() === true;
+            player_store.is_fullscreen = player_store.is_pseudo_fullscreen || !!(document.fullscreenElement || document.webkitFullscreenElement);
         };
-        if (fullscreen_container.onfullscreenchange !== undefined) {
-            fullscreen_container.onfullscreenchange = fullscreen_handler;
-        } else if (fullscreen_container.onwebkitfullscreenchange !== undefined) {
-            fullscreen_container.onwebkitfullscreenchange = fullscreen_handler;
-        }
+        const escape_handler = (event: KeyboardEvent) => {
+            if (event.key === 'Escape' && player_store.is_pseudo_fullscreen) {
+                player.fullScreen.cancel();
+                event.preventDefault();
+            }
+        };
+        // 回転中の標準 range から受け取り、DPlayer の既存シーク・音量処理へ戻す。
+        const pseudo_seek_handler = (event: Event) => {
+            if (!player_store.is_pseudo_fullscreen || !(event instanceof CustomEvent)) return;
+            const position = Number(event.detail);
+            if (Number.isFinite(position) && Number.isFinite(player.video.duration)) {
+                player.seek(Math.max(0, Math.min(position, player.video.duration)));
+            }
+        };
+        const pseudo_volume_handler = (event: Event) => {
+            if (!player_store.is_pseudo_fullscreen || !(event instanceof CustomEvent)) return;
+            const volume = Number(event.detail);
+            if (Number.isFinite(volume)) player.volume(Math.max(0, Math.min(volume, 1)));
+        };
+        document.addEventListener('KonomiPseudoFullscreenSeek', pseudo_seek_handler);
+        document.addEventListener('KonomiPseudoFullscreenVolume', pseudo_volume_handler);
+        document.addEventListener('fullscreenchange', fullscreen_handler);
+        document.addEventListener('webkitfullscreenchange', fullscreen_handler);
+        document.addEventListener('keydown', escape_handler);
+        this.fullscreen_handler_cleanup = () => {
+            document.removeEventListener('fullscreenchange', fullscreen_handler);
+            document.removeEventListener('webkitfullscreenchange', fullscreen_handler);
+            document.removeEventListener('keydown', escape_handler);
+            document.removeEventListener('KonomiPseudoFullscreenSeek', pseudo_seek_handler);
+            document.removeEventListener('KonomiPseudoFullscreenVolume', pseudo_volume_handler);
+        };
     }
 
 
@@ -2407,6 +2461,8 @@ class PlayerController {
             return;
         }
         this.destroying = true;
+        this.fullscreen_handler_cleanup?.();
+        this.fullscreen_handler_cleanup = null;
 
         // 非同期の終了処理を待つ間に視聴画面の DOM が外れるため、先に字幕と文字スーパーの描画を止める
         // aribb24.js がサイズ 0 の Canvas に字幕を再描画すると例外になる
