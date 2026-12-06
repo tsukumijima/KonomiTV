@@ -62,6 +62,7 @@ export interface ILocalClientSettings extends IClientSettings {
         created_at: number;
         updated_at: number;
     }[];
+    video_playback_rate: number;
     lshaped_screen_crop_enabled: boolean;
     lshaped_screen_crop_zoom_level: number;
     lshaped_screen_crop_x_position: number;
@@ -166,6 +167,9 @@ export const ILocalClientSettingsDefault: ILocalClientSettings = {
     mylist: [],
     // 「ビデオをみる」の視聴履歴
     watched_history: [],
+    // 「ビデオをみる」で前回変更した再生速度 (次回の再生時に復元する) (Default: 1倍) (同期無効)
+    // 端末ごとに見やすい速度が異なるため、サーバー設定同期で別端末へ引き継がない
+    video_playback_rate: 1,
 
     // ***** L字画面のクロップ設定 *****
 
@@ -373,6 +377,7 @@ export const SYNCABLE_SETTINGS_KEYS: (keyof IClientSettings)[] = [
     'saved_twitter_hashtags',
     'mylist',
     'watched_history',
+    // video_playback_rate: 同期無効
     // lshaped_screen_crop_enabled: 同期無効
     // lshaped_screen_crop_zoom_level: 同期無効
     // lshaped_screen_crop_x_position: 同期無効

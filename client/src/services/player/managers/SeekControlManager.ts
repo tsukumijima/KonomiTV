@@ -2,10 +2,12 @@
 import DPlayer from 'dplayer';
 
 import PlayerManager from '@/services/player/PlayerManager';
+import useSettingsStore from '@/stores/SettingsStore';
 
 
 /**
  * ビデオ視聴時のスキップ (秒送り/秒戻し) ボタンと高速シークを提供し、スマホでの操作バーのボタン配置を整理する PlayerManager
+ * あわせて、ビデオ視聴時に変更した再生速度を設定に保存し、次回の再生時に復元する
  * - コントロールバーに [30秒戻し] [10秒戻し] [再生] [10秒送り] [30秒送り] の並びでボタンを配置する
  * - 幅の狭いスマホの縦画面では、全画面ボタンを置く幅を空けるため [15秒戻し] [再生] [15秒送り] の 2 つだけにする
  * - 短押し: ボタンの秒数だけスキップ (連続タップは 220ms 以内を合算して 1 回のシークにまとめる)
@@ -43,6 +45,9 @@ class SeekControlManager implements PlayerManager {
     private is_fast_seeking = false;
     private fast_seek_timer: ReturnType<typeof setInterval> | null = null;
     private was_muted_before_fast_seek = false;
+
+    // 再生速度の変更を設定に保存する ratechange イベントのハンドラー (destroy 時に解除するため保持)
+    private rate_change_handler: (() => void) | null = null;
 
     // スマホ縦画面で左右のボタン列の高さを揃えるための監視
     private align_observer: ResizeObserver | null = null;
@@ -113,6 +118,26 @@ class SeekControlManager implements PlayerManager {
         this.player.on('fullscreen_cancel', this.align_handler);
         this.alignIconRows();
 
+        // 前回変更した再生速度を復元する
+        // 画質の切り替えなどで PlayerController が再生速度を引き継いだ場合はそちらを優先し、現在の再生速度が 1 倍のときだけ適用する
+        const settings_store = useSettingsStore();
+        const playback_speeds = this.player.options.playbackSpeed;
+        const saved_rate = settings_store.settings.video_playback_rate;
+        if (saved_rate !== 1 && playback_speeds.includes(saved_rate) && this.player.video.playbackRate === 1) {
+            this.player.speed(saved_rate);
+        }
+
+        // 再生速度の変更を検知して設定に保存する
+        // コメントの固定表示などで一時的に playbackRate を 0 にする場合があるため、再生速度の選択肢にある値だけを保存する
+        this.rate_change_handler = () => {
+            const rate = this.player.video.playbackRate;
+            if (playback_speeds.includes(rate) && settings_store.settings.video_playback_rate !== rate) {
+                settings_store.settings.video_playback_rate = rate;
+            }
+        };
+        // 画質の切り替えでは video 要素が差し替えられるため、差し替え後の video 要素のイベントも通知する DPlayer 経由で受け取る
+        this.player.on('ratechange', this.rate_change_handler);
+
         console.log('[SeekControlManager] Initialized.');
     }
 
@@ -122,6 +147,10 @@ class SeekControlManager implements PlayerManager {
      */
     public async destroy(): Promise<void> {
         this.stopFastSeek();
+        if (this.rate_change_handler !== null) {
+            this.player.off('ratechange', this.rate_change_handler);
+            this.rate_change_handler = null;
+        }
         this.align_observer?.disconnect();
         this.align_observer = null;
         if (this.align_handler !== null) {
