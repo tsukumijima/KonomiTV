@@ -20,6 +20,7 @@ import LiveCommentManager from '@/services/player/managers/LiveCommentManager';
 import LiveDataBroadcastingManager from '@/services/player/managers/LiveDataBroadcastingManager';
 import LiveEventManager from '@/services/player/managers/LiveEventManager';
 import MediaSessionManager from '@/services/player/managers/MediaSessionManager';
+import SeekControlManager from '@/services/player/managers/SeekControlManager';
 import PlayerManager from '@/services/player/PlayerManager';
 import Videos, { type IJikkyoComments } from '@/services/Videos';
 import useChannelsStore from '@/stores/ChannelsStore';
@@ -1241,6 +1242,7 @@ class PlayerController {
                 new DocumentPiPManager(this.player, this.playback_mode),
                 new KeyboardShortcutManager(this.player, this.playback_mode),
                 new MediaSessionManager(this.player, this.playback_mode),
+                new SeekControlManager(this.player, this.playback_mode),
                 new CommentAreaManager(this.player),
                 new CommentJumpManager(this.player, this.playback_mode,
                     () => this.video_jikkyo_comments,
