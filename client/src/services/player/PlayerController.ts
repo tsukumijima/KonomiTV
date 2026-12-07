@@ -306,6 +306,10 @@ class PlayerController {
             // 通信エラーで 1 回も計測できなかったときは、コンストラクタで選んだ画質プロファイル (前回の手動選択) のままにする
             if (is_measured === true) {
                 this.quality_profile_type = is_fast_response === true ? 'Wi-Fi' : 'Cellular';
+            }
+            // 計測できなかったときも選んだ画質プロファイルを保持し、チャンネルを切り替えるたびに計測し直すのを防ぐ
+            // 計測を待つ間にこの PlayerController が破棄されたときは、新しい PlayerController の推定結果を残すため保持しない
+            if (this.destroyed === false) {
                 player_store.estimated_quality_profile_type = this.quality_profile_type;
             }
             console.log(`[PlayerController] Quality profile selected by server response time: ${this.quality_profile_type}`);
