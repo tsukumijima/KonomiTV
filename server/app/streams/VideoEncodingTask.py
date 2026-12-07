@@ -694,7 +694,12 @@ class VideoEncodingTask:
                     # セグメント開始位置から遡る範囲を計算（最大 5000 パケット、ただしファイル先頭は超えない）
                     max_lookback_bytes = source_packet_size * 5000  # 5000 パケット分
                     search_start_pos = max(0, current_segment.source_file_position - max_lookback_bytes)
-                    search_end_pos = current_segment.source_file_position
+                    # ファイルの先頭付近から再生する場合は、セグメント開始位置より後ろも含めて、遡る範囲と同じ長さを探索する
+                    ## tsreplace で映像を差し替えた録画は、映像のビットレートが下がった分だけ映像が前に詰まり、
+                    ## 最初の PMT が映像の最初のキーフレームより後ろに来ることがある
+                    ## この場合に PAT/PMT を先頭に付加できないと、tsreadex が PMT を受け取るまでの映像を破棄し、最初のキーフレームが失われる
+                    ## 次のキーフレームまでの間隔が長い録画では、エンコーダーが映像の情報を解析できずに再生に失敗する
+                    search_end_pos = max(current_segment.source_file_position, search_start_pos + max_lookback_bytes)
 
                     # 探索範囲のデータを読み込む
                     file.seek(search_start_pos)
@@ -710,6 +715,9 @@ class VideoEncodingTask:
                     closest_pmt_packet: bytes | None = None
                     closest_pat_distance = float('inf')
                     closest_pmt_distance = float('inf')
+                    # ログに出力する、セグメント開始位置から見た PAT/PMT の位置 (負の値は開始位置より前、正の値は開始位置より後ろ)
+                    closest_pat_offset = 0
+                    closest_pmt_offset = 0
 
                     # TS パケットを1つずつ処理
                     ## 192 バイトのパケットでは、同期バイトは各パケットの先頭の TP_extra_header (4バイト) の後ろにある
@@ -751,6 +759,7 @@ class VideoEncodingTask:
                                         if closest_pat_packet is None or distance < closest_pat_distance:
                                             closest_pat_packet = packet
                                             closest_pat_distance = distance
+                                            closest_pat_offset = current_file_pos - current_segment.source_file_position
                                             # PMT の PID を取得
                                             for program_number, program_map_pid in pat:
                                                 if program_number != 0:
@@ -760,6 +769,7 @@ class VideoEncodingTask:
                                         # 開始位置以前に PAT が見つからなかった場合のフォールバック
                                         closest_pat_packet = packet
                                         closest_pat_distance = distance
+                                        closest_pat_offset = current_file_pos - current_segment.source_file_position
                                         for program_number, program_map_pid in pat:
                                             if program_number != 0:
                                                 temp_pmt_pid = program_map_pid
@@ -777,10 +787,12 @@ class VideoEncodingTask:
                                         if closest_pmt_packet is None or distance < closest_pmt_distance:
                                             closest_pmt_packet = packet
                                             closest_pmt_distance = distance
+                                            closest_pmt_offset = current_file_pos - current_segment.source_file_position
                                     elif closest_pmt_packet is None:
                                         # 開始位置以前に PMT が見つからなかった場合のフォールバック
                                         closest_pmt_packet = packet
                                         closest_pmt_distance = distance
+                                        closest_pmt_offset = current_file_pos - current_segment.source_file_position
                                     break
 
                         offset += source_packet_size
@@ -790,7 +802,7 @@ class VideoEncodingTask:
                         initial_pat_pmt_data = closest_pat_packet + closest_pmt_packet
                         logging.info(
                             f'{self.video_stream.log_prefix}[Segment {current_sequence}] '
-                            f'Extracted PAT/PMT (PAT at -{closest_pat_distance} bytes, PMT at -{closest_pmt_distance} bytes)'
+                            f'Extracted PAT/PMT (PAT at {closest_pat_offset:+d} bytes, PMT at {closest_pmt_offset:+d} bytes)'
                         )
                     else:
                         logging.warning(

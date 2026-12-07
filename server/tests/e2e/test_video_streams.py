@@ -14,7 +14,7 @@ import httpx2 as httpx
 import pytest
 import pytest_asyncio
 
-from app.constants import JST
+from app.constants import JST, LIBRARY_PATH
 from app.streams.VideoStream import VideoStream
 from tests.conftest import FIXTURES_DIR, RECORDED_FOLDER
 
@@ -26,6 +26,11 @@ STREAMING_FIXTURE_FILE_NAME = 'terrestrial-tsreplace-h264.ts'
 # ストリーミングのテストで使う録画ファイルの更新日時
 ## 録画の移動の照合 (サイズが同じで更新日時が前後2秒の範囲にあるレコードが候補になる) に巻き込まれないよう、録画スキャンのテストで使われていない日時を指定する
 STREAMING_FIXTURE_RECORDED_AT = datetime(2019, 8, 20, 20, 45, tzinfo=JST)
+
+# 最初の PMT が映像の最初のキーフレームより後ろにある録画ファイルと、その更新日時
+## tsreplace で映像を HEVC に差し替えた録画で、ファイルの先頭から PAT → 映像の最初のキーフレーム → PMT の順に並んでいる
+VIDEO_BEFORE_PMT_FIXTURE_FILE_NAME = 'terrestrial-tsreplace-hevc-video-before-pmt.ts'
+VIDEO_BEFORE_PMT_FIXTURE_RECORDED_AT = datetime(2026, 3, 10, 2, 6, tzinfo=JST)
 
 # セグメントのエンコードを待つリクエストのタイムアウト (秒)
 ## エンコードにかかる時間は CPU の状態によって変わるため、既定のタイムアウトでは足りない
@@ -117,14 +122,21 @@ async def GetRecordedProgramByPath(client: httpx.AsyncClient, file_path: Path) -
     return None
 
 
-async def EnsureStreamingRecording(client: httpx.AsyncClient, recorded_folder: Path) -> dict[str, Any]:
+async def EnsureStreamingRecording(
+    client: httpx.AsyncClient,
+    recorded_folder: Path,
+    file_name: str = STREAMING_FIXTURE_FILE_NAME,
+    recorded_at: datetime = STREAMING_FIXTURE_RECORDED_AT,
+) -> dict[str, Any]:
     """
     ストリーミングのテストで使う録画ファイルを録画フォルダに置き、録画番組として登録されるまで待つ
-    同じ録画フォルダを使うテストから繰り返し呼ばれても、置くファイルと登録される録画番組は1つだけになる
+    同じ録画フォルダを使うテストから繰り返し呼ばれても、置くファイルと登録される録画番組はファイルごとに1つだけになる
 
     Args:
         client (httpx.AsyncClient): テスト用のサーバーにつないだクライアント
         recorded_folder (Path): 録画フォルダのパス
+        file_name (str): tests/fixtures/recorded/ 以下のファイル名
+        recorded_at (datetime): 置いたファイルの更新日時
 
     Returns:
         dict[str, Any]: 登録された録画番組
@@ -134,14 +146,14 @@ async def EnsureStreamingRecording(client: httpx.AsyncClient, recorded_folder: P
     await WaitForStartupScan(client)
 
     # このファイルで最初に呼ばれたときだけ録画を置き、以降のテストは登録済みの録画番組を使い回す
-    recorded_path = recorded_folder / 'streaming' / STREAMING_FIXTURE_FILE_NAME
+    recorded_path = recorded_folder / 'streaming' / file_name
     if await anyio.Path(recorded_path).exists() is False:
         # 録画ファイルのコピーでイベントループを塞がないよう、別スレッドで置く
         await asyncio.to_thread(
             PlaceRecording,
-            STREAMING_FIXTURE_FILE_NAME,
+            file_name,
             recorded_folder / 'streaming',
-            STREAMING_FIXTURE_RECORDED_AT,
+            recorded_at,
         )
 
     # 監視で見つかり、番組情報を解析して登録されるまで待つ
@@ -185,12 +197,13 @@ async def cleanup_streaming_recording(client: httpx.AsyncClient) -> AsyncGenerat
     yield
 
     streaming_folder = RECORDED_FOLDER / 'streaming'
-    recorded_path = streaming_folder / STREAMING_FIXTURE_FILE_NAME
-    if await anyio.Path(recorded_path).exists() is True:
-        recorded_path.unlink(missing_ok=True)
-        async def IsRecordedProgramGone() -> bool:
-            return await GetRecordedProgramByPath(client, recorded_path) is None
-        await WaitUntil(IsRecordedProgramGone)
+    for file_name in [STREAMING_FIXTURE_FILE_NAME, VIDEO_BEFORE_PMT_FIXTURE_FILE_NAME]:
+        recorded_path = streaming_folder / file_name
+        if await anyio.Path(recorded_path).exists() is True:
+            recorded_path.unlink(missing_ok=True)
+            async def IsRecordedProgramGone() -> bool:
+                return await GetRecordedProgramByPath(client, recorded_path) is None
+            await WaitUntil(IsRecordedProgramGone)
     if await anyio.Path(streaming_folder).exists() is True:
         shutil.rmtree(streaming_folder, ignore_errors=True)
 
@@ -338,6 +351,78 @@ async def test_segment__returns_encoded_segment_data(client: httpx.AsyncClient, 
     )
     assert response.status_code == 200, response.text
     assert response.content == first_segment_data
+
+
+async def test_segment__first_segment_is_encoded_when_first_pmt_follows_first_keyframe(
+    client: httpx.AsyncClient,
+    recorded_folder: Path,
+) -> None:
+    """
+    最初の PMT が映像の最初のキーフレームより後ろにある録画でも、先頭のセグメントは録画の最初のキーフレームからエンコードされる
+    tsreplace で映像を差し替えた録画は、映像のビットレートが下がった分だけ映像が前に詰まり、PMT より先に最初のキーフレームが届くことがある
+    最初のキーフレームが失われると、先頭のセグメントは約11秒後の次のキーフレームから始まる別の場面になる
+    """
+
+    async def ExtractFirstVideoFrame(ts_data: bytes) -> bytes:
+        """
+        MPEG-TS の最初の映像フレームを、32x18 のグレースケールの画素値として取り出す
+
+        Args:
+            ts_data (bytes): MPEG-TS のデータ
+
+        Returns:
+            bytes: 32x18 のグレースケールの画素値 (576 バイト)
+        """
+
+        ffmpeg_process = await asyncio.subprocess.create_subprocess_exec(
+            LIBRARY_PATH['FFmpeg'],
+            '-hide_banner',
+            '-loglevel', 'error',
+            '-f', 'mpegts',
+            '-i', 'pipe:0',
+            '-frames:v', '1',
+            '-vf', 'scale=32:18,format=gray',
+            '-f', 'rawvideo',
+            'pipe:1',
+            stdin = asyncio.subprocess.PIPE,
+            stdout = asyncio.subprocess.PIPE,
+            stderr = asyncio.subprocess.DEVNULL,
+        )
+        frame_data, _ = await ffmpeg_process.communicate(ts_data)
+        assert len(frame_data) == 32 * 18
+        return frame_data
+
+    recorded_program = await EnsureStreamingRecording(
+        client,
+        recorded_folder,
+        VIDEO_BEFORE_PMT_FIXTURE_FILE_NAME,
+        VIDEO_BEFORE_PMT_FIXTURE_RECORDED_AT,
+    )
+    session_id = 'e2e-segment-video-before-pmt'
+    base_url = f'/api/streams/video/{recorded_program["id"]}/1080p'
+
+    response = await client.get(f'{base_url}/playlist', params = {'session_id': session_id})
+    assert response.status_code == 200, response.text
+
+    response = await client.get(
+        f'{base_url}/segment',
+        params = {'session_id': session_id, 'sequence': 0, 'cache_key': 'e2e-segment-video-before-pmt'},
+        timeout = SEGMENT_REQUEST_TIMEOUT,
+    )
+    assert response.status_code == 200, response.text
+    assert response.headers['Content-Type'] == 'video/mp2t'
+    assert len(response.content) > 0
+    assert response.content[0] == 0x47
+
+    # 先頭のセグメントの最初のフレームが、録画の最初のフレームと同じ場面であることを確かめる
+    ## 再エンコードによる画質の差だけなら画素値の差の平均は 1 未満に収まり、別の場面になると 40 を超える
+    source_data = await anyio.Path(FIXTURES_DIR / 'recorded' / VIDEO_BEFORE_PMT_FIXTURE_FILE_NAME).read_bytes()
+    source_frame = await ExtractFirstVideoFrame(source_data)
+    segment_frame = await ExtractFirstVideoFrame(response.content)
+    pixel_difference_total = 0
+    for source_pixel, segment_pixel in zip(source_frame, segment_frame):
+        pixel_difference_total += abs(source_pixel - segment_pixel)
+    assert pixel_difference_total / len(source_frame) < 10
 
 
 # -------------------------------------------------------------------------------------
