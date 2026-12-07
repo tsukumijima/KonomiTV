@@ -1,7 +1,7 @@
 
 import APIClient from  '@/services/APIClient';
 import { IChannel } from '@/services/Channels';
-import Utils, { CommentUtils } from '@/utils';
+import Utils, { CommentUtils, ProgramUtils } from '@/utils';
 
 /** ソート順序を表す型 (desc / asc は番組の開始時刻順、file_path_asc / file_path_desc は録画ファイルのパスの自然順) */
 export type SortOrder = 'desc' | 'asc' | 'file_path_asc' | 'file_path_desc';
@@ -249,6 +249,41 @@ class Videos {
         }
 
         return response.data;
+    }
+
+
+    /**
+     * 指定した作品名の録画番組をすべて取得する
+     * 作品名で録画番組を検索し、検索結果から番組タイトルから取り出した作品名が一致するものだけを残す
+     * (検索は部分一致のため、「ニュース」で「ニュースウオッチ9」も見つかるが、作品名が異なるので除外される)
+     * @param series_title 作品名 (ProgramUtils.extractSeriesTitle() で取り出したもの)
+     * @returns 放送日時の古い順に並んだ録画番組のリスト or 取得に失敗した場合は null
+     */
+    static async fetchSeriesVideos(series_title: string): Promise<IRecordedProgram[] | null> {
+
+        // 検索結果はページに分かれて返るため、すべてのページを取得する
+        // 長寿番組で件数が多すぎる場合に備え、取得するページ数には上限を設ける
+        const MAX_PAGES = 10;
+        const programs: IRecordedProgram[] = [];
+        let fetched_count = 0;
+        for (let page = 1; page <= MAX_PAGES; page++) {
+            const result = await Videos.searchVideos(series_title, 'asc', page);
+            if (result === null) {
+                return null;
+            }
+            fetched_count += result.recorded_programs.length;
+            for (const program of result.recorded_programs) {
+                if (ProgramUtils.extractSeriesTitle(program.title) === series_title) {
+                    programs.push(program);
+                }
+            }
+            // 最後のページまで取得したら終える
+            if (result.recorded_programs.length === 0 || fetched_count >= result.total) {
+                break;
+            }
+        }
+
+        return programs;
     }
 
 

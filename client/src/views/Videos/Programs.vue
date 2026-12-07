@@ -14,14 +14,38 @@
                     <RecordedProgramList
                         :title="Utils.isSmartphoneVertical() ? '録画番組' : '録画番組一覧'"
                         :programs="programs"
-                        :total="total_programs"
+                        :total="view_mode === 'Series' ? series_list.length : total_programs"
                         :page="current_page"
                         :sortOrder="sort_order"
+                        :sortItems="view_mode === 'Series' ? [
+                            { title: '新しい順', value: 'desc' },
+                            { title: '古い順', value: 'asc' },
+                        ] : undefined"
                         :isLoading="is_loading"
                         :showBackButton="true"
                         :showEmptyMessage="!is_loading"
+                        :emptyIcon="is_failed ? 'fluent:warning-20-regular' : undefined"
+                        :emptyMessage="is_failed ? '録画番組を読み込めませんでした。' : undefined"
+                        :emptySubMessage="is_failed ? 'ページを再読み込みするか、時間をおいてもう一度開いてください。' : undefined"
                         @update:page="updatePage"
-                        @update:sortOrder="updateSortOrder($event as SortOrder)" />
+                        @update:sortOrder="updateSortOrder($event as SortOrder)">
+                        <template #actions>
+                            <!-- 録画ごとの表示と、作品ごとにまとめた表示を切り替える (Google ドライブと同じく、切り替え先の表示のアイコンを表示する) -->
+                            <v-btn class="recorded-programs-view-mode" variant="flat" color="background-lighten-1" rounded="lg"
+                                :aria-label="view_mode === 'Series' ? '録画ごとに表示' : 'シリーズごとに表示'"
+                                :title="view_mode === 'Series' ? '録画ごとに表示' : 'シリーズごとに表示'"
+                                @click="updateViewMode(view_mode === 'Series' ? 'Program' : 'Series')">
+                                <Icon :icon="view_mode === 'Series' ? 'fluent:list-20-regular' : 'fluent:stack-20-regular'" width="22px" height="22px" />
+                            </v-btn>
+                        </template>
+                        <template v-if="view_mode === 'Series'" #items>
+                            <!-- 録画が 1 件だけの作品は、まとめずにその録画をそのまま表示する -->
+                            <template v-for="series in displaySeriesList" :key="series.title">
+                                <RecordedProgram v-if="series.programs.length === 1" :program="series.programs[0]" />
+                                <RecordedSeries v-else :seriesTitle="series.title" :programs="series.programs" />
+                            </template>
+                        </template>
+                    </RecordedProgramList>
                 </div>
             </div>
         </main>
@@ -29,42 +53,144 @@
 </template>
 <script lang="ts" setup>
 
-import { onMounted, ref, watch } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 
 import Breadcrumbs from '@/components/Breadcrumbs.vue';
 import HeaderBar from '@/components/HeaderBar.vue';
 import Navigation from '@/components/Navigation.vue';
 import SPHeaderBar from '@/components/SPHeaderBar.vue';
+import RecordedProgram from '@/components/Videos/RecordedProgram.vue';
 import RecordedProgramList from '@/components/Videos/RecordedProgramList.vue';
+import RecordedSeries from '@/components/Videos/RecordedSeries.vue';
 import { IRecordedProgram, SortOrder } from '@/services/Videos';
 import Videos from '@/services/Videos';
+import useSettingsStore from '@/stores/SettingsStore';
 import useUserStore from '@/stores/UserStore';
-import Utils from '@/utils';
+import Utils, { ProgramUtils } from '@/utils';
 
 // ルーター
 const route = useRoute();
 const router = useRouter();
+
+// 設定
+const settingsStore = useSettingsStore();
+
+// 表示方法 (録画ごと / シリーズごと)
+const view_mode = computed(() => settingsStore.settings.video_programs_view_mode);
 
 // 録画番組のリスト
 const programs = ref<IRecordedProgram[]>([]);
 const total_programs = ref(0);
 const is_loading = ref(true);
 
-// 現在のページ番号
-const current_page = ref(1);
+// 録画番組を読み込めなかったかどうか (0 件と区別して表示するため)
+const is_failed = ref(false);
+
+// シリーズごとの表示で、作品名ごとにまとめた録画番組のリスト (最新の回が新しい作品の順)
+const series_list = ref<{title: string; programs: IRecordedProgram[]}[]>([]);
 
 // 並び順
 const sort_order = ref<SortOrder>('desc');
 
+// シリーズごとの表示で、現在のページに表示する作品
+// 新しい順では最新の回が新しい作品から、古い順では最新の回が古い作品から並べる
+// 録画番組の一覧と同じく、1 ページに 30 件ずつ表示する
+const displaySeriesList = computed(() => {
+    const sorted_series_list = sort_order.value === 'asc' ? [...series_list.value].reverse() : series_list.value;
+    return sorted_series_list.slice((current_page.value - 1) * 30, current_page.value * 30);
+});
+
+// 現在のページ番号
+const current_page = ref(1);
+
 // 録画番組を取得
 const fetchPrograms = async () => {
+    is_failed.value = false;
+
+    // シリーズごとの表示では、すべての録画番組を取得して作品名ごとにまとめる
+    if (view_mode.value === 'Series') {
+        await fetchSeriesList();
+        is_loading.value = false;
+        return;
+    }
+
     const result = await Videos.fetchVideos(sort_order.value, current_page.value);
     if (result) {
         programs.value = result.recorded_programs;
         total_programs.value = result.total;
+    } else {
+        is_failed.value = true;
     }
     is_loading.value = false;
+};
+
+// すべての録画番組を取得し、番組タイトルから取り出した作品名ごとにまとめる
+const fetchSeriesList = async () => {
+
+    // 録画番組の一覧 API は 30 件ずつしか返さないため、1 ページ目で総数を確認してから残りのページを取得する
+    // サーバーに負荷をかけすぎないよう、残りのページは 4 ページずつ並行して取得する
+    const first_page = await Videos.fetchVideos('desc', 1);
+    if (first_page === null) {
+        is_failed.value = true;
+        series_list.value = [];
+        return;
+    }
+    const all_programs = [...first_page.recorded_programs];
+    const page_count = Math.ceil(first_page.total / 30);
+    for (let page = 2; page <= page_count; page += 4) {
+        const pages: number[] = [];
+        for (let offset = 0; offset < 4 && page + offset <= page_count; offset++) {
+            pages.push(page + offset);
+        }
+        const results = await Promise.all(pages.map((target_page) => Videos.fetchVideos('desc', target_page)));
+        for (const result of results) {
+            if (result === null) {
+                is_failed.value = true;
+                series_list.value = [];
+                return;
+            }
+            all_programs.push(...result.recorded_programs);
+        }
+    }
+
+    // 放送日時の新しい順に並んだ録画番組を、作品名ごとにまとめる
+    // Map は追加した順を保つため、最新の回が新しい作品から順に並ぶ
+    const series_map = new Map<string, IRecordedProgram[]>();
+    for (const program of all_programs) {
+        const series_title = ProgramUtils.extractSeriesTitle(program.title);
+        const series_programs = series_map.get(series_title);
+        if (series_programs === undefined) {
+            series_map.set(series_title, [program]);
+        } else {
+            series_programs.push(program);
+        }
+    }
+    series_list.value = Array.from(series_map, ([title, series_programs]) => ({title, programs: series_programs}));
+};
+
+// 表示方法を切り替える
+const updateViewMode = async (mode: 'Program' | 'Series') => {
+    settingsStore.settings.video_programs_view_mode = mode;
+    current_page.value = 1;  // ページを1に戻す
+    is_loading.value = true;
+    // シリーズごとの表示にはファイル名順がないため、ファイル名順で表示していたときは新しい順に戻す
+    const is_file_path_order = sort_order.value === 'file_path_asc' || sort_order.value === 'file_path_desc';
+    if (mode === 'Series' && is_file_path_order) {
+        sort_order.value = 'desc';
+    }
+    // ページと並び順がすでにクエリと同じときはクエリが変わらず再取得されないため、ここで取得する
+    if ((route.query.page === undefined || route.query.page === '1') && (mode === 'Program' || is_file_path_order === false)) {
+        await fetchPrograms();
+        return;
+    }
+    await router.replace({
+        query: {
+            ...route.query,
+            order: sort_order.value,
+            page: '1',
+        },
+    });
 };
 
 // ページを更新
@@ -102,6 +228,11 @@ watch(() => route.query, async (newQuery) => {
     // ソート順を同期
     if (newQuery.order) {
         sort_order.value = newQuery.order as SortOrder;
+    }
+    // シリーズごとの表示では、取得済みの作品のリストからページを切り出して表示するため、取得し直さない
+    if (view_mode.value === 'Series' && series_list.value.length > 0) {
+        is_loading.value = false;
+        return;
     }
     await fetchPrograms();
 }, { deep: true });
@@ -152,6 +283,19 @@ onMounted(async () => {
     @include smartphone-vertical {
         padding: 16px 8px !important;
         padding-top: 8px !important;
+    }
+}
+
+// 表示方法の切り替えボタン (並び順の選択欄と同じ高さにそろえる)
+.recorded-programs-view-mode {
+    min-width: 40px !important;
+    width: 40px;
+    height: 40px !important;
+    padding: 0px !important;
+    margin-left: 12px;
+    color: rgb(var(--v-theme-text)) !important;
+    @include smartphone-vertical {
+        margin-left: 8px;
     }
 }
 

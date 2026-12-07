@@ -74,8 +74,6 @@ export default defineComponent({
     methods: {
         /**
          * 視聴中の録画番組と同じ作品の録画番組を取得する
-         * 作品名で録画番組を検索し、検索結果から作品名が一致するものだけを残す
-         * (検索は部分一致のため、「ニュース」で「ニュースウオッチ9」も見つかるが、作品名が異なるので除外される)
          */
         async fetchSeriesPrograms(): Promise<void> {
             // 録画番組の情報を読み込む前 (ID が -1) は取得しない
@@ -83,38 +81,14 @@ export default defineComponent({
             if (recordedProgramId === -1) {
                 return;
             }
-            const seriesTitle = this.series_title;
             this.is_loading = true;
-
-            // 検索結果はページに分かれて返るため、すべてのページを取得する
-            // 長寿番組で件数が多すぎる場合に備え、取得するページ数には上限を設ける
-            const MAX_PAGES = 10;
-            const programs: IRecordedProgram[] = [];
-            let isFailed = false;
-            let fetchedCount = 0;
-            for (let page = 1; page <= MAX_PAGES; page++) {
-                const result = await Videos.searchVideos(seriesTitle, 'asc', page);
-                if (result === null) {
-                    isFailed = true;
-                    break;
-                }
-                fetchedCount += result.recorded_programs.length;
-                for (const program of result.recorded_programs) {
-                    if (ProgramUtils.extractSeriesTitle(program.title) === seriesTitle) {
-                        programs.push(program);
-                    }
-                }
-                // 最後のページまで取得したら終える
-                if (result.recorded_programs.length === 0 || fetchedCount >= result.total) {
-                    break;
-                }
-            }
+            const seriesPrograms = await Videos.fetchSeriesVideos(this.series_title);
 
             // 取得を待つ間に別の録画番組に切り替えた場合は反映しない
             if (this.playerStore.recorded_program.id !== recordedProgramId) {
                 return;
             }
-            this.series_programs = isFailed ? null : programs;
+            this.series_programs = seriesPrograms;
             this.is_loading = false;
         },
     },

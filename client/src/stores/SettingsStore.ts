@@ -50,6 +50,7 @@ export interface ILocalClientSettings extends IClientSettings {
     twitter_panel_post_targets: Record<string, ITwitterPanelPostTarget>;
     twitter_reply_thread_states: Record<string, ITwitterReplyThreadState>;
     bluesky_reply_thread_states: Record<string, IBlueskyReplyThreadState>;
+    video_programs_view_mode: 'Program' | 'Series';
     saved_twitter_hashtags: string[];
     mylist: {
         type: 'Series' | 'RecordedProgram';
@@ -159,6 +160,9 @@ export const ILocalClientSettingsDefault: ILocalClientSettings = {
     // Bluesky アカウントごとのリプライツリー状態 (同期無効)
     // 実況中の一時的な投稿状態なので、サーバー設定同期で別端末へ引き継がない
     bluesky_reply_thread_states: {},
+    // 録画番組一覧の表示方法 (録画ごと / シリーズごと) (同期無効)
+    // シリーズごとの表示は番組タイトルから取り出した作品名でまとめる、クライアントだけで完結する表示のため、サーバー設定同期の対象に加えない
+    video_programs_view_mode: 'Program',
     // 保存している Twitter のハッシュタグが入るリスト
     saved_twitter_hashtags: [],
 
@@ -370,6 +374,7 @@ export const SYNCABLE_SETTINGS_KEYS: (keyof IClientSettings)[] = [
     // twitter_panel_post_targets: 同期無効
     // twitter_reply_thread_states: 同期無効
     // bluesky_reply_thread_states: 同期無効
+    // video_programs_view_mode: 同期無効
     'saved_twitter_hashtags',
     'mylist',
     'watched_history',
