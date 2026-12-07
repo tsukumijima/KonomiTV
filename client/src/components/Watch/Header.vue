@@ -1,6 +1,6 @@
 <template>
     <header class="watch-header" :class="{'watch-header--video': playback_mode === 'Video'}">
-        <router-link class="watch-header__back-icon" v-ripple :to="playback_mode === 'Live' ? '/tv/' : '/videos/'">
+        <router-link class="watch-header__back-icon" v-ripple :to="back_path">
             <Icon icon="fluent:chevron-left-12-filled" width="21px" />
         </router-link>
         <img class="watch-header__broadcaster" v-if="playback_mode === 'Live'"
@@ -25,6 +25,7 @@ import { defineComponent, PropType } from 'vue';
 
 import type { Dayjs } from 'dayjs';
 
+import { video_watch_back_path } from '@/router';
 import useChannelsStore from '@/stores/ChannelsStore';
 import usePlayerStore from '@/stores/PlayerStore';
 import useSettingsStore from '@/stores/SettingsStore';
@@ -57,6 +58,14 @@ export default defineComponent({
     },
     computed: {
         ...mapStores(useChannelsStore, usePlayerStore, useSettingsStore),
+
+        // 「戻る」の行き先: 録画再生時は再生画面を開く直前に表示していた画面 (一覧の絞り込み・ページを維持) に戻る
+        back_path(): string {
+            if (this.playback_mode === 'Live') {
+                return '/tv/';
+            }
+            return video_watch_back_path;
+        },
 
         // 元の放送時刻を表示すべきかどうか
         // 録画再生時かつ設定がオンの場合に true
