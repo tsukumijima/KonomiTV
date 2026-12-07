@@ -302,6 +302,12 @@ class SeekControlManager implements PlayerManager {
                 padding-left: 6px !important;
                 padding-right: 6px !important;
             }
+            /* DPlayer の CSS がボタンの outline を消しているため、キーボードやリモコンで選択中のスキップボタンに枠線を表示する */
+            .dplayer-controller .dplayer-icons .dplayer-skip-icon:focus-visible {
+                outline: 2px solid rgba(255, 255, 255, 0.85) !important;
+                outline-offset: -2px;
+                border-radius: 6px;
+            }
             /* 15秒戻し / 15秒送り は、幅の狭いスマホの縦画面でのみ表示する */
             .dplayer-controller .dplayer-icons.dplayer-icons-left .dplayer-skip-icon--narrow {
                 display: none !important;
@@ -427,11 +433,13 @@ class SeekControlManager implements PlayerManager {
      */
     private getSeekableEndSeconds(): number {
         const video = this.player.video;
-        if (Number.isFinite(video.duration) && video.duration > 0) {
-            return Math.max(0, video.duration - 0.1);
-        }
+        // 追いかけ再生中は duration が録画先端より先の値になることがあるため、seekable の末尾を先に参照する
         if (video.seekable.length > 0) {
             return Math.max(0, video.seekable.end(video.seekable.length - 1) - 0.1);
+        }
+        // seekable を取得できないときだけ、duration を代わりに使う
+        if (Number.isFinite(video.duration) && video.duration > 0) {
+            return Math.max(0, video.duration - 0.1);
         }
         return video.currentTime;
     }
