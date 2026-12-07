@@ -41,7 +41,8 @@
                         <template v-if="view_mode === 'Series'" #items>
                             <!-- 録画が 1 件だけの作品は、まとめずにその録画をそのまま表示する -->
                             <template v-for="series in displaySeriesList" :key="series.title">
-                                <RecordedProgram v-if="series.programs.length === 1" :program="series.programs[0]" />
+                                <RecordedProgram v-if="series.programs.length === 1" :program="series.programs[0]"
+                                    @deleted="handleSeriesProgramDeleted" />
                                 <RecordedSeries v-else :seriesTitle="series.title" :programs="series.programs" />
                             </template>
                         </template>
@@ -100,6 +101,18 @@ const displaySeriesList = computed(() => {
     const sorted_series_list = sort_order.value === 'asc' ? [...series_list.value].reverse() : series_list.value;
     return sorted_series_list.slice((current_page.value - 1) * 30, current_page.value * 30);
 });
+
+// シリーズごとの表示で録画を削除したときは、その録画を作品から除き、録画がなくなった作品は一覧から除く
+const handleSeriesProgramDeleted = (id: number) => {
+    const new_series_list: {title: string; programs: IRecordedProgram[]}[] = [];
+    for (const series of series_list.value) {
+        const series_programs = series.programs.filter(program => program.id !== id);
+        if (series_programs.length > 0) {
+            new_series_list.push({title: series.title, programs: series_programs});
+        }
+    }
+    series_list.value = new_series_list;
+};
 
 // 現在のページ番号
 const current_page = ref(1);
