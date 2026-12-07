@@ -147,12 +147,14 @@ class PlayerController {
             this.quality_profile_type = player_store.selected_quality_profile_type;
         } else {
             // 手動変更がない場合は、現在の回線種別から画質プロファイルを選ぶ
-            // Wi-Fi 回線の場合や回線種別を取得できなかった場合は、Wi-Fi 向けの画質プロファイルを使う
             const network_circuit_type = PlayerUtils.getNetworkCircuitType();
-            if (network_circuit_type === 'Cellular') {
-                this.quality_profile_type = 'Cellular';
+            if (network_circuit_type !== null) {
+                this.quality_profile_type = network_circuit_type;
             } else {
-                this.quality_profile_type = 'Wi-Fi';
+                // iOS / iPadOS の Safari のように回線種別を取得できない場合は、前回の視聴で最後に手動選択した画質プロファイルを使う
+                // 一度も手動選択していない場合は、Wi-Fi 向けの画質プロファイルを使う
+                const settings_store = useSettingsStore();
+                this.quality_profile_type = settings_store.settings.selected_quality_profile_type ?? 'Wi-Fi';
             }
         }
 
@@ -2005,6 +2007,8 @@ class PlayerController {
                 if (toggle_mobile_profile_input.checked) {
                     this.quality_profile_type = 'Cellular';
                     player_store.selected_quality_profile_type = this.quality_profile_type;
+                    // 回線種別を取得できないブラウザでは、次に視聴画面を開いたときもこの選択を使えるように保存しておく
+                    useSettingsStore().settings.selected_quality_profile_type = this.quality_profile_type;
                     player_store.event_emitter.emit('PlayerRestartRequired', {
                         message: 'モバイル回線向けの画質プロファイルに切り替えました。',
                         // 他の通知と被らないように、メッセージを遅らせて表示する
@@ -2017,6 +2021,8 @@ class PlayerController {
                 } else {
                     this.quality_profile_type = 'Wi-Fi';
                     player_store.selected_quality_profile_type = this.quality_profile_type;
+                    // 回線種別を取得できないブラウザでは、次に視聴画面を開いたときもこの選択を使えるように保存しておく
+                    useSettingsStore().settings.selected_quality_profile_type = this.quality_profile_type;
                     player_store.event_emitter.emit('PlayerRestartRequired', {
                         message: 'Wi-Fi 回線向けの画質プロファイルに切り替えました。',
                         // 他の通知と被らないように、メッセージを遅らせて表示する
