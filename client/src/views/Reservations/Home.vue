@@ -29,7 +29,7 @@
                         @delete="handleReservationDeleted" />
                     <!-- キーワード自動予約セクション (EDCB バックエンドの場合のみ利用できる) -->
                     <ReservationConditionList ref="reservationConditionList" v-if="isEDCBBackend"
-                        @changed="updateAllSections" />
+                        @changed="handleReservationConditionChanged" />
                     <!-- 予約数ランキングセクション -->
                     <ToruRanking ref="toruRanking"
                         :limit="10"
@@ -135,6 +135,13 @@ const handleReservationDeleted = (deleted_reservation_id: number) => {
     console.log(`Reservation ${deleted_reservation_id} deleted, refreshing list...`);
     updateAllSections();
     // 削除した録画予約の番組が予約数ランキングにも含まれる場合に備えて、ランキング側の録画予約済みの表示も更新する
+    void toruRanking.value?.updateReservations();
+};
+
+// キーワード自動予約の有効・無効の切り替えや削除で、録画予約が追加・削除された時の処理
+const handleReservationConditionChanged = () => {
+    updateAllSections();
+    // 追加・削除された録画予約の番組が予約数ランキングにも含まれる場合に備えて、ランキング側の録画予約済みの表示も更新する
     void toruRanking.value?.updateReservations();
 };
 

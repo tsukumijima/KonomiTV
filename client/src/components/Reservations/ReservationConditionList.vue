@@ -27,14 +27,14 @@
                 </div>
             </div>
             <div class="reservation-condition" v-for="condition in conditions ?? []" :key="condition.id"
-                :class="{'reservation-condition--disabled': condition.record_settings.is_enabled === false}">
+                :class="{'reservation-condition--disabled': isConditionEnabled(condition) === false}">
                 <div class="reservation-condition__main">
                     <div class="reservation-condition__keyword">{{ getDisplayKeyword(condition) }}</div>
                     <div class="reservation-condition__meta">
                         <span>{{ getDisplayChannels(condition) }}</span>
                         <span class="reservation-condition__separator">・</span>
                         <span>予約 {{ condition.reservation_count }}件</span>
-                        <template v-if="condition.record_settings.is_enabled === false">
+                        <template v-if="isConditionEnabled(condition) === false">
                             <span class="reservation-condition__separator">・</span>
                             <span class="reservation-condition__disabled-label">無効</span>
                         </template>
@@ -43,7 +43,7 @@
                 <div class="reservation-condition__actions">
                     <!-- 自動予約の有効・無効の切り替え -->
                     <v-switch color="primary" density="compact" hide-details inset
-                        :model-value="condition.record_settings.is_enabled"
+                        :model-value="isConditionEnabled(condition)"
                         :disabled="busyConditionId === condition.id"
                         @update:model-value="toggleEnabled(condition)" />
                     <!-- 削除のほかに項目がないため、メニューにはまとめず、確認のダイアログを表示したうえで削除する -->
@@ -63,8 +63,12 @@
                 <v-card-text class="pt-2 pb-0">
                     <div class="reservation-condition-dialog__keyword">{{ getDisplayKeyword(deleteTarget) }}</div>
                     <v-checkbox color="secondary" density="compact" hide-details v-model="isDeleteRelatedReservations"
-                        :label="`この条件で追加された録画予約 (${relatedReservations.length}件) も削除する`" />
-                    <div class="reservation-condition-dialog__note" v-if="relatedReservations.some((reservation) => reservation.is_recording_in_progress)">
+                        :label="relatedReservationsLabel" />
+                    <div class="reservation-condition-dialog__note" v-if="relatedReservations === null">
+                        この条件で追加された録画予約を読み込めませんでした。条件だけを削除する場合は、チェックを外してください。
+                    </div>
+                    <div class="reservation-condition-dialog__note"
+                        v-else-if="relatedReservations !== undefined && relatedReservations.some((reservation) => reservation.is_recording_in_progress)">
                         録画中の予約は削除せず、そのまま録画を続けます。
                     </div>
                 </v-card-text>
@@ -74,7 +78,9 @@
                         <Icon icon="fluent:dismiss-16-filled" width="18px" height="18px" />
                         <span class="ml-1">キャンセル</span>
                     </v-btn>
-                    <v-btn class="px-3" color="error" variant="flat" height="40" :loading="isDeleting" @click="deleteCondition">
+                    <!-- 関連する録画予約もあわせて削除するときは、録画予約を読み込めるまで削除できないようにする -->
+                    <v-btn class="px-3" color="error" variant="flat" height="40" :loading="isDeleting"
+                        :disabled="isDeleteRelatedReservations && !Array.isArray(relatedReservations)" @click="deleteCondition">
                         <Icon icon="fluent:delete-16-regular" width="18px" height="18px" />
                         <span class="ml-1">自動予約を削除</span>
                     </v-btn>
@@ -87,6 +93,7 @@
 
 import { computed, onMounted, ref } from 'vue';
 
+import Programs, { IProgram } from '@/services/Programs';
 import ReservationConditions, { IReservationCondition } from '@/services/ReservationConditions';
 import Reservations, { IReservation } from '@/services/Reservations';
 import useChannelsStore from '@/stores/ChannelsStore';
@@ -113,8 +120,11 @@ const deleteTarget = ref<IReservationCondition | null>(null);
 const isDeleteRelatedReservations = ref(true);
 const isDeleting = ref(false);
 
-// 削除確認ダイアログで、削除するキーワード自動予約から追加された録画予約を探すための録画予約の一覧
-const allReservations = ref<IReservation[]>([]);
+// 削除するキーワード自動予約から追加された録画予約 (読み込み中は undefined、読み込みに失敗した場合は null)
+const relatedReservations = ref<IReservation[] | null | undefined>(undefined);
+
+// 一覧の取得の世代番号 (定期更新と操作後の取得が重なったときに、最後に開始した取得の結果だけを反映するために使う)
+let fetchConditionsGeneration = 0;
 
 /**
  * EDCB の検索キーワードの先頭に付く制御用の接頭辞 (例: "D!{100270000}") を取り除く
@@ -123,15 +133,6 @@ const allReservations = ref<IReservation[]>([]);
  */
 const stripKeywordPrefix = (keyword: string): string => {
     return keyword.replace(/^(?:[A-Za-z]!\{[^}]*\})+/, '').trim();
-};
-
-/**
- * 全角・半角や連続する空白の違いを吸収して、キーワードを比較できる形にする
- * @param text 比較する文字列
- * @returns 正規化した文字列
- */
-const normalizeKeyword = (text: string): string => {
-    return text.normalize('NFKC').replace(/\s+/g, ' ').trim();
 };
 
 /**
@@ -145,6 +146,17 @@ const getDisplayKeyword = (condition: IReservationCondition): string => {
         return '(キーワードなし)';
     }
     return keyword;
+};
+
+/**
+ * キーワード自動予約が有効かどうかを取得する
+ * EpgTimer の「無効」にあたる検索条件の is_enabled が false の場合は、番組の検索と録画予約の追加が行われない
+ * 録画設定の is_enabled が false の場合も、追加された録画予約は録画されないため、無効として表示する
+ * @param condition キーワード自動予約
+ * @returns 有効なら true
+ */
+const isConditionEnabled = (condition: IReservationCondition): boolean => {
+    return condition.program_search_condition.is_enabled === true && condition.record_settings.is_enabled === true;
 };
 
 /**
@@ -174,28 +186,58 @@ const getDisplayChannels = (condition: IReservationCondition): string => {
     return `${channelNames.slice(0, 2).join('、')} ほか${channelNames.length - 2}局`;
 };
 
-// 削除するキーワード自動予約から追加された録画予約
-// EDCB は自動予約で追加した録画予約のコメントに「EPG自動予約(キーワード)」を記録するため、そのキーワードで照合する
-const relatedReservations = computed<IReservation[]>(() => {
-    if (deleteTarget.value === null) {
-        return [];
+// 削除確認ダイアログの「録画予約も削除する」の文言 (読み込みの状態と件数を表示する)
+const relatedReservationsLabel = computed<string>(() => {
+    if (relatedReservations.value === undefined) {
+        return 'この条件で追加された録画予約 (読み込み中...) も削除する';
     }
-    const keyword = normalizeKeyword(stripKeywordPrefix(deleteTarget.value.program_search_condition.keyword));
+    if (relatedReservations.value === null) {
+        return 'この条件で追加された録画予約も削除する';
+    }
+    return `この条件で追加された録画予約 (${relatedReservations.value.length}件) も削除する`;
+});
+
+/**
+ * キーワード自動予約から追加された録画予約を取得する
+ * EpgTimer の自動予約の予約一覧と同じく、条件で番組を検索し、検索された番組の録画予約のうち自動予約で追加されたものを返す
+ * 予約のコメントのキーワードでは、同じキーワードで対象チャンネルなどが異なる別の条件の予約と区別できないため、検索結果で照合する
+ * @param condition キーワード自動予約
+ * @returns 録画予約のリスト (取得に失敗した場合は null)
+ */
+const fetchRelatedReservations = async (condition: IReservationCondition): Promise<IReservation[] | null> => {
+    // 無効にした条件も、有効だったときに追加した録画予約を探せるよう、有効にした状態で検索する
+    const [searchResult, reservationsResult] = await Promise.all([
+        Programs.searchPrograms({...condition.program_search_condition, is_enabled: true}),
+        Reservations.fetchReservations(),
+    ]);
+    if (searchResult === null || reservationsResult === null) {
+        return null;
+    }
+
+    // 検索された番組を、network_id・service_id・event_id で引けるようにする
+    const getProgramKey = (program: IProgram) => `${program.network_id}-${program.service_id}-${program.event_id}`;
+    const searchedProgramKeys = new Set(searchResult.programs.map((program) => getProgramKey(program)));
+
+    // 手動で追加した録画予約は対象外にするため、EDCB が自動予約で追加した予約のコメント (「EPG自動予約」で始まる) に限る
     const reservations: IReservation[] = [];
-    for (const reservation of allReservations.value) {
-        const comment = normalizeKeyword(reservation.comment);
-        if (comment.startsWith('EPG自動予約') && comment.includes(`(${keyword})`)) {
+    for (const reservation of reservationsResult.reservations) {
+        if (reservation.comment.startsWith('EPG自動予約') && searchedProgramKeys.has(getProgramKey(reservation.program))) {
             reservations.push(reservation);
         }
     }
     return reservations;
-});
+};
 
 /**
  * キーワード自動予約の一覧を取得する
  */
 const fetchConditions = async () => {
+    // 定期更新と操作後の取得が重なった場合に、先に開始した取得の遅れた結果で新しい一覧を上書きしないようにする
+    const generation = ++fetchConditionsGeneration;
     const result = await ReservationConditions.fetchReservationConditions();
+    if (generation !== fetchConditionsGeneration) {
+        return;
+    }
     conditions.value = result === null ? null : result.reservation_conditions;
     isLoading.value = false;
 };
@@ -206,11 +248,15 @@ const fetchConditions = async () => {
  */
 const toggleEnabled = async (condition: IReservationCondition) => {
     busyConditionId.value = condition.id;
-    const recordSettings = {...condition.record_settings, is_enabled: !condition.record_settings.is_enabled};
+    // 無効にするときは、EpgTimer の「無効」と同じく検索条件だけを無効にし、録画設定はそのまま残す
+    // 有効にするときは、録画設定が無効になっている場合も録画されるよう、両方を有効にする
+    const isEnabled = !isConditionEnabled(condition);
+    const programSearchCondition = {...condition.program_search_condition, is_enabled: isEnabled};
+    const recordSettings = isEnabled ? {...condition.record_settings, is_enabled: true} : condition.record_settings;
     const updatedCondition = await ReservationConditions.updateReservationCondition(
-        condition.id, condition.program_search_condition, recordSettings);
+        condition.id, programSearchCondition, recordSettings);
     if (updatedCondition !== null) {
-        snackbarsStore.show('success', `「${getDisplayKeyword(condition)}」の自動予約を${recordSettings.is_enabled ? '有効' : '無効'}にしました。`);
+        snackbarsStore.show('success', `「${getDisplayKeyword(condition)}」の自動予約を${isEnabled ? '有効' : '無効'}にしました。`);
     }
     // 切り替えに失敗した場合もスイッチの表示を実際の状態に戻すため、一覧を取得し直す
     await fetchConditions();
@@ -225,12 +271,12 @@ const toggleEnabled = async (condition: IReservationCondition) => {
 const openDeleteDialog = async (condition: IReservationCondition) => {
     deleteTarget.value = condition;
     isDeleteRelatedReservations.value = true;
-    allReservations.value = [];
+    relatedReservations.value = undefined;
     isDeleteDialogOpen.value = true;
-    const result = await Reservations.fetchReservations();
+    const result = await fetchRelatedReservations(condition);
     // レスポンスを待つ間にダイアログを閉じたり別の条件を開いたりした場合は反映しない
-    if (result !== null && deleteTarget.value === condition) {
-        allReservations.value = result.reservations;
+    if (deleteTarget.value === condition) {
+        relatedReservations.value = result;
     }
 };
 
@@ -242,13 +288,26 @@ const deleteCondition = async () => {
         return;
     }
 
-    // 押した時点の削除対象と、削除する録画予約を保持しておく (録画中の予約は録画を続けるため削除しない)
+    // 押した時点の削除対象を保持しておく
     const target = deleteTarget.value;
     const isDeleteRelated = isDeleteRelatedReservations.value;
-    const reservationsToDelete = relatedReservations.value.filter((reservation) => reservation.is_recording_in_progress === false);
 
     isDeleting.value = true;
     busyConditionId.value = target.id;
+
+    // ダイアログを開いている間に録画が始まった予約を削除しないよう、削除する直前に録画予約を取得し直す (録画中の予約は録画を続けるため削除しない)
+    let reservationsToDelete: IReservation[] = [];
+    if (isDeleteRelated === true) {
+        const reservations = await fetchRelatedReservations(target);
+        if (reservations === null) {
+            // 録画予約を読み込めない場合は、条件も削除せずに中止する (エラーは API の呼び出し側で表示される)
+            isDeleting.value = false;
+            busyConditionId.value = null;
+            return;
+        }
+        reservationsToDelete = reservations.filter((reservation) => reservation.is_recording_in_progress === false);
+    }
+
     const isDeleted = await ReservationConditions.deleteReservationCondition(target.id);
     let deletedReservationCount = 0;
     if (isDeleted === true && isDeleteRelated === true) {
@@ -260,7 +319,10 @@ const deleteCondition = async () => {
     }
     isDeleting.value = false;
     busyConditionId.value = null;
-    isDeleteDialogOpen.value = false;
+    // 削除を待つ間に別の条件の削除確認ダイアログを開いた場合は、そのダイアログを閉じない
+    if (deleteTarget.value === target) {
+        isDeleteDialogOpen.value = false;
+    }
 
     if (isDeleted === true) {
         if (isDeleteRelated === true) {
