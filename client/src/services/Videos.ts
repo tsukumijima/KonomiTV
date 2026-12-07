@@ -261,25 +261,39 @@ class Videos {
      */
     static async fetchSeriesVideos(series_title: string): Promise<IRecordedProgram[] | null> {
 
-        // 検索結果はページに分かれて返るため、すべてのページを取得する
-        // 長寿番組で件数が多すぎる場合に備え、取得するページ数には上限を設ける
-        const MAX_PAGES = 10;
-        const programs: IRecordedProgram[] = [];
-        let fetched_count = 0;
-        for (let page = 1; page <= MAX_PAGES; page++) {
-            const result = await Videos.searchVideos(series_title, 'asc', page);
-            if (result === null) {
-                return null;
+        // 検索結果は 30 件ずつのページに分かれて返るため、1 ページ目で総数を確認してから残りのページを取得する
+        // サーバーに負荷をかけすぎないよう、残りのページは 4 ページずつ並行して取得する
+        const first_page = await Videos.searchVideos(series_title, 'asc', 1);
+        if (first_page === null) {
+            return null;
+        }
+        const search_results = [...first_page.recorded_programs];
+        const page_count = Math.ceil(first_page.total / 30);
+        for (let page = 2; page <= page_count; page += 4) {
+            const pages: number[] = [];
+            for (let offset = 0; offset < 4 && page + offset <= page_count; offset++) {
+                pages.push(page + offset);
             }
-            fetched_count += result.recorded_programs.length;
-            for (const program of result.recorded_programs) {
-                if (ProgramUtils.extractSeriesTitle(program.title) === series_title) {
-                    programs.push(program);
+            const results = await Promise.all(pages.map((target_page) => Videos.searchVideos(series_title, 'asc', target_page)));
+            for (const result of results) {
+                if (result === null) {
+                    return null;
                 }
+                search_results.push(...result.recorded_programs);
             }
-            // 最後のページまで取得したら終える
-            if (result.recorded_programs.length === 0 || fetched_count >= result.total) {
-                break;
+        }
+
+        // 作品名が一致する録画番組だけを残す
+        // 取得の途中で録画が増減するとページの境目がずれ、同じ録画番組が 2 回含まれることがあるため、ID で重複を除く
+        const programs: IRecordedProgram[] = [];
+        const program_ids = new Set<number>();
+        for (const program of search_results) {
+            if (program_ids.has(program.id)) {
+                continue;
+            }
+            program_ids.add(program.id);
+            if (ProgramUtils.extractSeriesTitle(program.title) === series_title) {
+                programs.push(program);
             }
         }
 

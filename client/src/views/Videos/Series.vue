@@ -25,7 +25,8 @@
                         :emptyMessage="is_failed ? 'この番組の録画を読み込めませんでした。' : 'この番組の録画は見つかりませんでした。'"
                         :emptySubMessage="is_failed ? 'ページを再読み込みするか、時間をおいてもう一度開いてください。' : '録画番組一覧から、ほかの番組を探してみてください。'"
                         @update:page="updatePage"
-                        @update:sortOrder="updateSortOrder($event as SortOrder)" />
+                        @update:sortOrder="updateSortOrder($event as SortOrder)"
+                        @deleted="handleProgramDeleted" />
                 </div>
             </div>
         </main>
@@ -109,6 +110,17 @@ const fetchSeriesPrograms = async () => {
         series_programs.value = sortPrograms(programs);
     }
     is_loading.value = false;
+};
+
+// 録画を削除したときは、取得済みの録画番組からも除き、並び順やページを変えても表示されないようにする
+const handleProgramDeleted = (id: number) => {
+    series_programs.value = series_programs.value.filter(program => program.id !== id);
+
+    // 削除で録画が減り、表示中のページが最後のページより後ろになったときは、最後のページを表示する
+    const last_page = Math.max(1, Math.ceil(series_programs.value.length / 30));
+    if (current_page.value > last_page) {
+        updatePage(last_page);
+    }
 };
 
 // ページを更新

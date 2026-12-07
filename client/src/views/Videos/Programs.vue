@@ -112,23 +112,47 @@ const handleSeriesProgramDeleted = (id: number) => {
         }
     }
     series_list.value = new_series_list;
+
+    // 削除で作品が減り、表示中のページが最後のページより後ろになったときは、最後のページを表示する
+    const last_page = Math.max(1, Math.ceil(series_list.value.length / 30));
+    if (current_page.value > last_page) {
+        updatePage(last_page);
+    }
 };
 
 // 現在のページ番号
 const current_page = ref(1);
 
+// 録画番組を取得した回数
+// 取得を待つ間に並び順や表示方法を変えて取得し直したとき、古い取得の結果を反映しないために使う
+let fetch_count = 0;
+
 // 録画番組を取得
 const fetchPrograms = async () => {
     is_failed.value = false;
+    fetch_count++;
+    const current_fetch_count = fetch_count;
 
     // シリーズごとの表示では、すべての録画番組を取得して作品名ごとにまとめる
     if (view_mode.value === 'Series') {
-        await fetchSeriesList();
+        const new_series_list = await fetchSeriesList();
+        if (current_fetch_count !== fetch_count) {
+            return;
+        }
+        if (new_series_list === null) {
+            is_failed.value = true;
+            series_list.value = [];
+        } else {
+            series_list.value = new_series_list;
+        }
         is_loading.value = false;
         return;
     }
 
     const result = await Videos.fetchVideos(sort_order.value, current_page.value);
+    if (current_fetch_count !== fetch_count) {
+        return;
+    }
     if (result) {
         programs.value = result.recorded_programs;
         total_programs.value = result.total;
@@ -139,15 +163,14 @@ const fetchPrograms = async () => {
 };
 
 // すべての録画番組を取得し、番組タイトルから取り出した作品名ごとにまとめる
-const fetchSeriesList = async () => {
+// 取得に失敗した場合は null を返す
+const fetchSeriesList = async (): Promise<{title: string; programs: IRecordedProgram[]}[] | null> => {
 
     // 録画番組の一覧 API は 30 件ずつしか返さないため、1 ページ目で総数を確認してから残りのページを取得する
     // サーバーに負荷をかけすぎないよう、残りのページは 4 ページずつ並行して取得する
     const first_page = await Videos.fetchVideos('desc', 1);
     if (first_page === null) {
-        is_failed.value = true;
-        series_list.value = [];
-        return;
+        return null;
     }
     const all_programs = [...first_page.recorded_programs];
     const page_count = Math.ceil(first_page.total / 30);
@@ -159,9 +182,7 @@ const fetchSeriesList = async () => {
         const results = await Promise.all(pages.map((target_page) => Videos.fetchVideos('desc', target_page)));
         for (const result of results) {
             if (result === null) {
-                is_failed.value = true;
-                series_list.value = [];
-                return;
+                return null;
             }
             all_programs.push(...result.recorded_programs);
         }
@@ -169,8 +190,14 @@ const fetchSeriesList = async () => {
 
     // 放送日時の新しい順に並んだ録画番組を、作品名ごとにまとめる
     // Map は追加した順を保つため、最新の回が新しい作品から順に並ぶ
+    // 取得の途中で録画が増減するとページの境目がずれ、同じ録画番組が 2 回含まれることがあるため、ID で重複を除く
     const series_map = new Map<string, IRecordedProgram[]>();
+    const program_ids = new Set<number>();
     for (const program of all_programs) {
+        if (program_ids.has(program.id)) {
+            continue;
+        }
+        program_ids.add(program.id);
         const series_title = ProgramUtils.extractSeriesTitle(program.title);
         const series_programs = series_map.get(series_title);
         if (series_programs === undefined) {
@@ -179,7 +206,7 @@ const fetchSeriesList = async () => {
             series_programs.push(program);
         }
     }
-    series_list.value = Array.from(series_map, ([title, series_programs]) => ({title, programs: series_programs}));
+    return Array.from(series_map, ([title, series_programs]) => ({title, programs: series_programs}));
 };
 
 // 表示方法を切り替える
@@ -187,6 +214,8 @@ const updateViewMode = async (mode: 'Program' | 'Series') => {
     settingsStore.settings.video_programs_view_mode = mode;
     current_page.value = 1;  // ページを1に戻す
     is_loading.value = true;
+    // 録画ごとの表示で録画が削除されていることがあるため、以前に取得した作品のリストを破棄して取得し直す
+    series_list.value = [];
     // シリーズごとの表示にはファイル名順がないため、ファイル名順で表示していたときは新しい順に戻す
     const is_file_path_order = sort_order.value === 'file_path_asc' || sort_order.value === 'file_path_desc';
     if (mode === 'Series' && is_file_path_order) {

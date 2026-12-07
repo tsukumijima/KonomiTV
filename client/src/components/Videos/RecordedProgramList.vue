@@ -154,12 +154,13 @@ const props = withDefaults(defineProps<{
 });
 
 // Emits
-defineEmits<{
+const emit = defineEmits<{
     (e: 'update:page', page: number): void;
     (e: 'update:sortOrder', order: SortOrder | MylistSortOrder): void;
     (e: 'more'): void;
     (e: 'cancelOfflineJob', jobID: string): void;
     (e: 'dismissOfflineJob', jobID: string): void;
+    (e: 'deleted', id: number): void;
 }>();
 
 // 現在のページ番号
@@ -199,6 +200,8 @@ const handleProgramDeleted = (id: number) => {
     displayPrograms.value = displayPrograms.value.filter(program => program.id !== id);
     // 合計数を1減らす
     displayTotal.value--;
+    // 取得済みの録画番組を保持している親コンポーネントにも、削除されたことを伝える
+    emit('deleted', id);
 };
 
 /** 一覧に表示する保存ジョブを取得する */

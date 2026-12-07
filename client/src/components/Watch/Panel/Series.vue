@@ -19,15 +19,15 @@
                 <span class="ml-1">再読み込み</span>
             </v-btn>
         </div>
-        <div class="series-empty" v-else-if="!is_loading && series_programs !== null && series_programs.length <= 1">
+        <div class="series-empty" v-else-if="!is_loading && series_programs !== null && has_other_programs === false">
             <Icon class="series-empty__icon" icon="fluent:video-clip-multiple-20-regular" width="44px" height="44px" />
             <div class="series-empty__message">同じ番組のほかの回の録画はありません。</div>
         </div>
-        <div class="series-programs" v-if="series_programs !== null && series_programs.length > 1">
+        <div class="series-programs" v-if="series_programs !== null && has_other_programs === true">
             <!-- RecordedProgram はダイアログを含む複数のルート要素を持ち、class を引き継がないため、div で包む -->
             <div class="series-programs__item" v-for="program in series_programs" :key="program.id"
                 :class="{'series-programs__item--current': program.id === playerStore.recorded_program.id}">
-                <RecordedProgram :program="program" />
+                <RecordedProgram :program="program" @deleted="handleProgramDeleted" />
             </div>
         </div>
     </div>
@@ -51,7 +51,11 @@ export default defineComponent({
         return {
             // 視聴中の録画番組と同じ作品の録画番組のリスト (放送日時の古い順、読み込みに失敗した場合は null)
             series_programs: [] as IRecordedProgram[] | null,
+            // series_programs がどの作品の録画番組か
+            loaded_series_title: '',
             is_loading: true,
+            // 録画番組を取得した回数 (取得を待つ間に取得し直したとき、古い取得の結果を反映しないために使う)
+            fetch_count: 0,
         };
     },
     computed: {
@@ -60,6 +64,20 @@ export default defineComponent({
         // 視聴中の録画番組の作品名
         series_title(): string {
             return ProgramUtils.extractSeriesTitle(this.playerStore.recorded_program.title);
+        },
+
+        // 視聴中の回のほかに、同じ作品の録画があるか
+        // オフライン保存から再生している回はサーバーから削除済みのことがあるため、件数ではなく視聴中の回以外の録画で判断する
+        has_other_programs(): boolean {
+            if (this.series_programs === null) {
+                return false;
+            }
+            for (const program of this.series_programs) {
+                if (program.id !== this.playerStore.recorded_program.id) {
+                    return true;
+                }
+            }
+            return false;
         },
     },
     watch: {
@@ -82,14 +100,34 @@ export default defineComponent({
                 return;
             }
             this.is_loading = true;
-            const seriesPrograms = await Videos.fetchSeriesVideos(this.series_title);
+            this.fetch_count++;
+            const fetchCount = this.fetch_count;
+            const seriesTitle = this.series_title;
 
-            // 取得を待つ間に別の録画番組に切り替えた場合は反映しない
-            if (this.playerStore.recorded_program.id !== recordedProgramId) {
+            // 別の作品に切り替えたときは、読み込みを待つ間に前の作品の録画が表示されないよう、取得済みの録画番組を破棄する
+            if (seriesTitle !== this.loaded_series_title) {
+                this.series_programs = [];
+            }
+            const seriesPrograms = await Videos.fetchSeriesVideos(seriesTitle);
+
+            // 取得を待つ間に取得し直した場合は、新しい取得の結果を残すため反映しない
+            if (this.fetch_count !== fetchCount) {
                 return;
             }
             this.series_programs = seriesPrograms;
+            this.loaded_series_title = seriesTitle;
             this.is_loading = false;
+        },
+
+        /**
+         * 録画を削除したときに、一覧と件数から除く
+         * @param id 削除した録画番組の ID
+         */
+        handleProgramDeleted(id: number): void {
+            if (this.series_programs === null) {
+                return;
+            }
+            this.series_programs = this.series_programs.filter(program => program.id !== id);
         },
     },
 });

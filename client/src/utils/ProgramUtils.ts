@@ -713,9 +713,16 @@ export class ProgramUtils {
     static extractSeriesTitle(title: string): string {
         let seriesTitle = title.trim();
 
+        // 先頭の番組の属性を表す記号 (例: [新]・[再]) を取り除く
+        // 初回だけ [新] が付くため、取り除いて 2 回目以降の回と同じ作品名にする
+        const attributePattern = /^(?:\[[^\]]{1,2}\][\s\u3000]*)+/;
+        seriesTitle = seriesTitle.replace(attributePattern, '');
+
         // 先頭の放送枠の名前を取り除く (例: 【土曜ドラマ】・<ノイタミナ>・TVアニメ・アニメA・)
         seriesTitle = seriesTitle.replace(/^【[^】]*】/, '');
         seriesTitle = seriesTitle.replace(/^[<＜][^>＞]*[>＞]\s*/, '');
+        // 放送枠の名前の後ろに付いた番組の属性を表す記号 (例: 「<ノイタミナ>[新]」) も取り除く
+        seriesTitle = seriesTitle.replace(attributePattern, '');
         // 「TVアニメ「作品名」特番」のような特番は、かぎ括弧の中を作品名とする
         const specialProgram = seriesTitle.match(/^TVアニメ「([^」]+)」/);
         if (specialProgram !== null) {
