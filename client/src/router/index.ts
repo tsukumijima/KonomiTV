@@ -270,7 +270,9 @@ router.beforeResolve((to, from, next) => {
 // 最後に表示した録画番組の一覧ページの URL を保持する (Watch/Header.vue で参照する)
 // ページを再読み込みすると初期値の /videos/ に戻るが、一覧から再生画面へ移る通常の操作では必ず保持されている
 export let last_video_list_path = '/videos/';
-router.afterEach((to) => {
+router.afterEach((to, from, failure) => {
+    // 遷移がキャンセルされたときも afterEach は呼ばれるため、実際に表示した一覧の URL だけを保持する
+    if (failure) return;
     // 録画番組の一覧・検索・番組一覧と、マイリスト・視聴履歴を表示したときだけ保持する
     const is_video_list = (to.path.startsWith('/videos') && !to.path.startsWith('/videos/watch')) ||
         to.path.startsWith('/mylist') || to.path.startsWith('/watched-history');
