@@ -266,19 +266,20 @@ router.beforeResolve((to, from, next) => {
     }
 });
 
-// 録画番組の再生画面から「戻る」で直前の一覧 (検索の絞り込み・ページ・並び順を含む) に戻れるよう、
-// 最後に表示した録画番組の一覧ページの URL を保持する (Watch/Header.vue で参照する)
-// ページを再読み込みすると初期値の /videos/ に戻るが、一覧から再生画面へ移る通常の操作では必ず保持されている
-export let last_video_list_path = '/videos/';
+// 録画番組の再生画面から「戻る」で、再生画面を開く直前に表示していた画面 (検索の絞り込み・ページ・並び順を含む) に戻れるよう、
+// 再生画面へ移るときに直前の画面の URL を保持する (Watch/Header.vue で参照する)
+// ページを再読み込みしたときや、URL を直接開いたときは、初期値の /videos/ に戻る
+export let video_watch_back_path = '/videos/';
 router.afterEach((to, from, failure) => {
-    // 遷移がキャンセルされたときも afterEach は呼ばれるため、実際に表示した一覧の URL だけを保持する
+    // 遷移がキャンセルされたときも afterEach は呼ばれるため、実際に再生画面を表示したときだけ保持する
     if (failure) return;
-    // 録画番組の一覧・検索・番組一覧と、マイリスト・視聴履歴を表示したときだけ保持する
-    const is_video_list = (to.path.startsWith('/videos') && !to.path.startsWith('/videos/watch')) ||
-        to.path.startsWith('/mylist') || to.path.startsWith('/watched-history');
-    if (is_video_list) {
-        last_video_list_path = to.fullPath;
-    }
+    // 録画番組の再生画面へ移ったときだけ保持する
+    if (to.path.startsWith('/videos/watch') === false) return;
+    // ページの読み込み直後の最初の遷移は、直前の画面がないため初期値のままにする
+    if (from.matched.length === 0) return;
+    // シリーズの別の回など、再生画面から別の録画の再生画面へ移ったときは、最初に再生画面を開いた画面を保持し続ける
+    if (from.path.startsWith('/videos/watch')) return;
+    video_watch_back_path = from.fullPath;
 });
 
 export default router;
