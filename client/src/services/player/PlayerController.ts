@@ -130,6 +130,10 @@ class PlayerController {
     // 一時ミュートで発火した volumechange を、ユーザー操作として保存しないために使う
     private is_live_startup_temporary_muted = false;
 
+    // init() で、サーバーへの応答時間から画質プロファイルを選び直すかどうか
+    // 回線種別を取得できないモバイル端末で、視聴画面内で手動変更していないときだけ true にし、一度選び直したら false に戻す
+    private should_select_quality_profile_by_response_time = false;
+
 
     /**
      * コンストラクタ
@@ -151,10 +155,20 @@ class PlayerController {
             if (network_circuit_type !== null) {
                 this.quality_profile_type = network_circuit_type;
             } else {
-                // iOS / iPadOS の Safari のように回線種別を取得できない場合は、前回の視聴で最後に手動選択した画質プロファイルを使う
+                // 回線種別を取得できない場合は、前回の視聴で最後に手動選択した画質プロファイルを使う
                 // 一度も手動選択していない場合は、Wi-Fi 向けの画質プロファイルを使う
                 const settings_store = useSettingsStore();
                 this.quality_profile_type = settings_store.settings.selected_quality_profile_type ?? 'Wi-Fi';
+                // iOS / iPadOS の Safari のように回線種別を取得できないモバイル端末では、サーバーへの応答時間から画質プロファイルを選び直す
+                // この視聴画面ですでに計測済みならその結果を使い、未計測なら init() で計測する
+                // PC は自宅の LAN 内で視聴することが多いため、選び直さずに上記の画質プロファイルを使う
+                if (Utils.isMobileDevice() === true) {
+                    if (player_store.estimated_quality_profile_type !== null) {
+                        this.quality_profile_type = player_store.estimated_quality_profile_type;
+                    } else {
+                        this.should_select_quality_profile_by_response_time = true;
+                    }
+                }
             }
         }
 
@@ -258,6 +272,44 @@ class PlayerController {
         // ライブ視聴かつザッピングを経てチャンネルが確定した場合、破棄を遅らせていた以前の PlayerController に紐づく
         // KeyboardShortcutManager がこのタイミングで破棄される
         player_store.is_player_initialized = true;
+
+        // 回線種別を取得できないモバイル端末では、サーバーへの応答時間から自宅の LAN 内で視聴しているかを推定し、画質プロファイルを選ぶ
+        // 視聴画面内で手動変更済みのときは、その選択を優先する
+        if (this.should_select_quality_profile_by_response_time === true && player_store.selected_quality_profile_type === null) {
+            this.should_select_quality_profile_by_response_time = false;
+            // 軽い API を最大 3 回取得し、1 回でも 20 ミリ秒未満で応答したら、自宅の LAN 内とみなして Wi-Fi 向けの画質プロファイルにする
+            // モバイル回線からの応答は 50 ミリ秒以上かかるため、3 回とも 20 ミリ秒以上かかったらモバイル回線向けの画質プロファイルにする
+            // 視聴の開始を長く待たせないよう、1 回あたり 300 ミリ秒で打ち切る (打ち切った回は 20 ミリ秒以上かかった回として扱う)
+            let is_fast_response = false;
+            let is_measured = false;
+            for (let count = 0; count < 3; count++) {
+                const start_time = performance.now();
+                try {
+                    const response = await fetch(`${Utils.api_base_url}/version`, {
+                        cache: 'no-store',
+                        signal: AbortSignal.timeout(300),
+                    });
+                    await response.arrayBuffer();
+                } catch (error) {
+                    // 打ち切った回は計測できた回として扱い、通信エラーの回は計測できなかった回として扱う
+                    if (error instanceof DOMException && error.name === 'TimeoutError') {
+                        is_measured = true;
+                    }
+                    continue;
+                }
+                is_measured = true;
+                if (performance.now() - start_time < 20) {
+                    is_fast_response = true;
+                    break;
+                }
+            }
+            // 通信エラーで 1 回も計測できなかったときは、コンストラクタで選んだ画質プロファイル (前回の手動選択) のままにする
+            if (is_measured === true) {
+                this.quality_profile_type = is_fast_response === true ? 'Wi-Fi' : 'Cellular';
+                player_store.estimated_quality_profile_type = this.quality_profile_type;
+            }
+            console.log(`[PlayerController] Quality profile selected by server response time: ${this.quality_profile_type}`);
+        }
 
         // ブラウザが H.265 / HEVC の再生に対応していて、かつ通信節約モードが有効なとき、H.265 / HEVC で再生する
         let is_hevc_playback = false;
