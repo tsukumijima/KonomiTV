@@ -50,6 +50,7 @@ export interface ILocalClientSettings extends IClientSettings {
     twitter_panel_post_targets: Record<string, ITwitterPanelPostTarget>;
     twitter_reply_thread_states: Record<string, ITwitterReplyThreadState>;
     bluesky_reply_thread_states: Record<string, IBlueskyReplyThreadState>;
+    selected_quality_profile_type: 'Wi-Fi' | 'Cellular' | null;
     saved_twitter_hashtags: string[];
     mylist: {
         type: 'Series' | 'RecordedProgram';
@@ -159,6 +160,11 @@ export const ILocalClientSettingsDefault: ILocalClientSettings = {
     // Bluesky アカウントごとのリプライツリー状態 (同期無効)
     // 実況中の一時的な投稿状態なので、サーバー設定同期で別端末へ引き継がない
     bluesky_reply_thread_states: {},
+    // 視聴画面の設定メニューで最後に手動で選択した画質プロファイル (Wi-Fi 回線向け / モバイル回線向け) (同期無効)
+    // PC のブラウザのように回線の種類を取得できないブラウザで、次に視聴画面を開いたときの画質プロファイルに使う
+    // iOS / iPadOS の Safari のように回線の種類を取得できないモバイル端末では、サーバーへの応答時間を測れなかったときにだけ使う
+    // どの回線で視聴しているかは端末ごとに異なるため、サーバー設定同期で別端末へ引き継がない
+    selected_quality_profile_type: null,
     // 保存している Twitter のハッシュタグが入るリスト
     saved_twitter_hashtags: [],
 
@@ -370,6 +376,7 @@ export const SYNCABLE_SETTINGS_KEYS: (keyof IClientSettings)[] = [
     // twitter_panel_post_targets: 同期無効
     // twitter_reply_thread_states: 同期無効
     // bluesky_reply_thread_states: 同期無効
+    // selected_quality_profile_type: 同期無効
     'saved_twitter_hashtags',
     'mylist',
     'watched_history',
