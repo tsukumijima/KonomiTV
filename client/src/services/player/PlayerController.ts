@@ -278,7 +278,7 @@ class PlayerController {
         if (this.should_select_quality_profile_by_response_time === true && player_store.selected_quality_profile_type === null) {
             this.should_select_quality_profile_by_response_time = false;
             // 軽い API を最大 3 回取得し、1 回でも 20 ミリ秒未満で応答したら、自宅の LAN 内とみなして Wi-Fi 向けの画質プロファイルにする
-            // モバイル回線からの応答は 50 ミリ秒以上かかるため、3 回とも 20 ミリ秒以上かかったらモバイル回線向けの画質プロファイルにする
+            // モバイル回線からの応答は 50 ミリ秒以上かかるため、計測できた回がすべて 20 ミリ秒以上かかったらモバイル回線向けの画質プロファイルにする
             // 視聴の開始を長く待たせないよう、1 回あたり 300 ミリ秒で打ち切る (打ち切った回は 20 ミリ秒以上かかった回として扱う)
             let is_fast_response = false;
             let is_measured = false;
@@ -307,11 +307,15 @@ class PlayerController {
             if (is_measured === true) {
                 this.quality_profile_type = is_fast_response === true ? 'Wi-Fi' : 'Cellular';
             }
-            // 計測できなかったときも選んだ画質プロファイルを保持し、チャンネルを切り替えるたびに計測し直すのを防ぐ
-            // 計測を待つ間にこの PlayerController が破棄されたときは、新しい PlayerController の推定結果を残すため保持しない
-            if (this.destroyed === false) {
-                player_store.estimated_quality_profile_type = this.quality_profile_type;
+            // 計測を待つ間に視聴画面を離れるなどしてこの PlayerController が破棄されたときは、ここで初期化を終える
+            // 推定結果は新しい PlayerController のものを残し、破棄済みの PlayerController では DPlayer を作成しない
+            // TypeScript は await を挟んでも init() の冒頭で false にした値のままと推論するため、boolean として比較する
+            if ((this.destroyed as boolean) === true || this.destroying === true) {
+                console.log('[PlayerController] Initialization aborted because the player was destroyed while measuring response time.');
+                return;
             }
+            // 計測できなかったときも選んだ画質プロファイルを保持し、チャンネルを切り替えるたびに計測し直すのを防ぐ
+            player_store.estimated_quality_profile_type = this.quality_profile_type;
             console.log(`[PlayerController] Quality profile selected by server response time: ${this.quality_profile_type}`);
         }
 
