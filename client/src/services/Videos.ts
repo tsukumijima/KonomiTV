@@ -171,7 +171,7 @@ export interface IRecordedPrograms {
     recorded_programs: IRecordedProgram[];
 }
 
-/** 録画フォルダがあるドライブの容量を表すインターフェイス (ローカル改造) */
+/** 録画フォルダがあるドライブの容量を表すインターフェイス */
 export interface IRecordedFolderStorage {
     path: string;
     total_bytes: number;
@@ -179,7 +179,7 @@ export interface IRecordedFolderStorage {
     free_bytes: number;
 }
 
-/** 録画フォルダごとのドライブの容量を表すインターフェイス (ローカル改造) */
+/** 録画フォルダごとのドライブの容量を表すインターフェイス */
 export interface IRecordedFoldersStorage {
     recorded_folders: IRecordedFolderStorage[];
 }
@@ -266,7 +266,7 @@ class Videos {
 
 
     /**
-     * 録画フォルダごとに、フォルダがあるドライブの容量を取得する (ローカル改造)
+     * 録画フォルダごとに、フォルダがあるドライブの容量を取得する
      * ビデオをみる画面で定期的に呼び出すため、エラーはスナックバーではなく画面内に表示する
      * @returns 録画フォルダごとのドライブの容量 or 取得に失敗した場合は null
      */

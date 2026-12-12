@@ -10,7 +10,7 @@
                         { name: 'ホーム', path: '/' },
                         { name: 'ビデオをみる', path: '/videos/', disabled: true },
                     ]" />
-                    <!-- 録画フォルダの空き容量 (ローカル改造) -->
+                    <!-- 録画フォルダの空き容量 -->
                     <div class="videos-storage" v-if="storage !== undefined">
                         <div class="videos-storage__failed" v-if="storage === null">
                             <Icon icon="fluent:hard-drive-20-regular" width="18px" height="18px" />
@@ -105,7 +105,7 @@ const total_watched_programs = ref(0);
 
 const is_loading = ref(true);
 
-// 録画フォルダの空き容量 (ローカル改造)
+// 録画フォルダの空き容量
 // 取得前は undefined 、取得に失敗した場合は null
 const storage = ref<IRecordedFoldersStorage | null | undefined>(undefined);
 
@@ -180,12 +180,12 @@ const fetchWatchedPrograms = async () => {
     }
 };
 
-// 録画フォルダの空き容量を取得 (ローカル改造)
+// 録画フォルダの空き容量を取得
 const fetchStorage = async () => {
     storage.value = await Videos.fetchStorage();
 };
 
-// バイト数を GB 単位 (1TB 以上は TB 単位) の文字列に変換する (ローカル改造)
+// バイト数を GB 単位 (1TB 以上は TB 単位) の文字列に変換する
 const formatBytes = (bytes: number): string => {
     const gb = bytes / 1024 ** 3;
     if (gb >= 1024) {
@@ -286,7 +286,7 @@ onUnmounted(() => {
         }
     }
 
-    // 録画フォルダの空き容量 (ローカル改造)
+    // 録画フォルダの空き容量
     .videos-storage {
         margin-bottom: 20px;
         @include smartphone-vertical {
