@@ -216,7 +216,10 @@ export default defineComponent({
         padding: 0px 8px;
         border-radius: 8px;
         overflow: hidden;
-        contain-intrinsic-height: auto 100px;
+        // タッチデバイスではパネルのタブ自体が content-visibility で描画を切り替えるため、入れ子の content-visibility: auto が
+        // iOS Safari で再評価されず、最初に描画された数件のほかが空白のまま残る
+        // パネルに並ぶ録画は多くないため、描画を省略せずにすべて描画する
+        content-visibility: visible;
     }
     :deep(.recorded-program__container) {
         padding: 8px 0px;
