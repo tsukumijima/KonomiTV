@@ -10,6 +10,27 @@
                         { name: 'ホーム', path: '/' },
                         { name: 'ビデオをみる', path: '/videos/', disabled: true },
                     ]" />
+                    <!-- 録画フォルダの空き容量 (ローカル改造) -->
+                    <div class="videos-storage" v-if="storage !== undefined">
+                        <div class="videos-storage__failed" v-if="storage === null">
+                            <Icon icon="fluent:hard-drive-20-regular" width="18px" height="18px" />
+                            <span class="ml-2">録画フォルダの空き容量を取得できませんでした。しばらくすると自動で再取得します。</span>
+                        </div>
+                        <div class="videos-storage__folder" v-for="folder in storage?.recorded_folders ?? []" :key="folder.path"
+                            :class="{'videos-storage__folder--low': folder.free_bytes / folder.total_bytes < 0.1}">
+                            <div class="videos-storage__heading">
+                                <Icon icon="fluent:hard-drive-20-regular" width="18px" height="18px" />
+                                <span class="videos-storage__label">空き容量</span>
+                                <span class="videos-storage__path" v-if="(storage?.recorded_folders.length ?? 0) > 1">{{folder.path}}</span>
+                                <span class="videos-storage__value">
+                                    <strong>{{formatBytes(folder.free_bytes)}}</strong> / {{formatBytes(folder.total_bytes)}}
+                                </span>
+                            </div>
+                            <div class="videos-storage__bar">
+                                <div class="videos-storage__bar-used" :style="{width: `${folder.used_bytes / folder.total_bytes * 100}%`}"></div>
+                            </div>
+                        </div>
+                    </div>
                     <RecordedProgramList
                         class="videos-home-container__recent-programs"
                         :class="{'videos-home-container__recent-programs--loading': recent_programs.length === 0 && is_loading}"
@@ -65,7 +86,7 @@ import HeaderBar from '@/components/HeaderBar.vue';
 import Navigation from '@/components/Navigation.vue';
 import SPHeaderBar from '@/components/SPHeaderBar.vue';
 import RecordedProgramList from '@/components/Videos/RecordedProgramList.vue';
-import { IRecordedProgram } from '@/services/Videos';
+import { IRecordedFoldersStorage, IRecordedProgram } from '@/services/Videos';
 import Videos from '@/services/Videos';
 import useSettingsStore from '@/stores/SettingsStore';
 import useUserStore from '@/stores/UserStore';
@@ -83,6 +104,10 @@ const watched_programs = ref<IRecordedProgram[]>([]);
 const total_watched_programs = ref(0);
 
 const is_loading = ref(true);
+
+// 録画フォルダの空き容量 (ローカル改造)
+// 取得前は undefined 、取得に失敗した場合は null
+const storage = ref<IRecordedFoldersStorage | null | undefined>(undefined);
 
 // 自動更新用の interval ID を保持
 const autoRefreshInterval = ref<number | null>(null);
@@ -155,11 +180,26 @@ const fetchWatchedPrograms = async () => {
     }
 };
 
+// 録画フォルダの空き容量を取得 (ローカル改造)
+const fetchStorage = async () => {
+    storage.value = await Videos.fetchStorage();
+};
+
+// バイト数を GB 単位 (1TB 以上は TB 単位) の文字列に変換する (ローカル改造)
+const formatBytes = (bytes: number): string => {
+    const gb = bytes / 1024 ** 3;
+    if (gb >= 1024) {
+        return `${(gb / 1024).toFixed(2)} TB`;
+    }
+    return `${gb.toFixed(1)} GB`;
+};
+
 // 各セクションの更新関数を管理するオブジェクト
 const sectionUpdaters = {
     recentPrograms: fetchRecentPrograms,
     mylistPrograms: fetchMylistPrograms,
     watchedPrograms: fetchWatchedPrograms,
+    storage: fetchStorage,
 } as const;
 
 // 全セクションの更新を実行
@@ -243,6 +283,73 @@ onUnmounted(() => {
             @include smartphone-vertical {
                 margin-top: 16px;
             }
+        }
+    }
+
+    // 録画フォルダの空き容量 (ローカル改造)
+    .videos-storage {
+        margin-bottom: 20px;
+        @include smartphone-vertical {
+            margin-bottom: 12px;
+            padding: 0 4px;
+        }
+        user-select: none;
+
+        &__failed {
+            display: flex;
+            align-items: center;
+            font-size: 13.5px;
+            color: rgb(var(--v-theme-text-darken-1));
+        }
+
+        &__folder + &__folder {
+            margin-top: 10px;
+        }
+
+        &__heading {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            font-size: 13.5px;
+            color: rgb(var(--v-theme-text-darken-1));
+        }
+
+        &__path {
+            overflow: hidden;
+            white-space: nowrap;
+            text-overflow: ellipsis;
+            min-width: 0;
+        }
+
+        &__value {
+            margin-left: auto;
+            white-space: nowrap;
+            strong {
+                color: rgb(var(--v-theme-text));
+                font-size: 15px;
+            }
+        }
+
+        &__bar {
+            height: 6px;
+            margin-top: 6px;
+            border-radius: 3px;
+            background: rgb(var(--v-theme-background-lighten-2));
+            overflow: hidden;
+        }
+
+        &__bar-used {
+            height: 100%;
+            border-radius: 3px;
+            background: rgb(var(--v-theme-primary));
+        }
+
+        // 空き容量が全体の 10% を切ったら赤色で表示する
+        &__folder--low &__value strong {
+            color: rgb(var(--v-theme-error));
+        }
+        &__folder--low &__bar-used {
+            background: rgb(var(--v-theme-error));
         }
     }
 

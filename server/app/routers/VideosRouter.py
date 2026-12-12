@@ -4,6 +4,7 @@ import hashlib
 import json
 import pathlib
 import re
+import shutil
 from datetime import datetime
 from email.utils import parsedate
 from typing import Annotated, Any, Literal, cast
@@ -28,6 +29,7 @@ from starlette.datastructures import Headers
 from tortoise import connections
 
 from app import logging, schemas
+from app.config import Config
 from app.constants import STATIC_DIR, THUMBNAILS_DIR
 from app.metadata.RecordedScanTask import RecordedScanTask
 from app.metadata.ThumbnailGenerator import ThumbnailGenerator
@@ -776,6 +778,39 @@ async def VideosSearchAPI(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail='Failed to execute raw SQL query',
         )
+
+
+@router.get(
+    '/storage',
+    summary = '録画フォルダ容量 API',
+    response_description = '録画フォルダごとの、フォルダがあるドライブの容量。',
+    response_model = schemas.RecordedFoldersStorage,
+)
+async def VideosStorageAPI() -> schemas.RecordedFoldersStorage:
+    """
+    録画フォルダごとに、フォルダがあるドライブの全体の容量・使用済みの容量・空き容量を取得する。<br>
+    録画をあとどれくらい保存できるかを、ビデオをみる画面で確認できるようにするために使う。
+    """
+
+    recorded_folders: list[schemas.RecordedFolderStorage] = []
+    for recorded_folder in Config().video.recorded_folders:
+
+        # ネットワークドライブなどで応答に時間がかかってもイベントループを止めないよう、別スレッドで取得する
+        ## 録画フォルダに一時的にアクセスできない場合は、そのフォルダだけを除外して残りのフォルダの容量を返す
+        try:
+            disk_usage = await asyncio.to_thread(shutil.disk_usage, str(recorded_folder))
+        except OSError as ex:
+            logging.warning(f'[VideosStorageAPI] Failed to get disk usage of {recorded_folder}:', exc_info=ex)
+            continue
+
+        recorded_folders.append(schemas.RecordedFolderStorage(
+            path = str(recorded_folder),
+            total_bytes = disk_usage.total,
+            used_bytes = disk_usage.used,
+            free_bytes = disk_usage.free,
+        ))
+
+    return schemas.RecordedFoldersStorage(recorded_folders=recorded_folders)
 
 
 @router.get(

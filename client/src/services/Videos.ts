@@ -171,6 +171,19 @@ export interface IRecordedPrograms {
     recorded_programs: IRecordedProgram[];
 }
 
+/** 録画フォルダがあるドライブの容量を表すインターフェイス (ローカル改造) */
+export interface IRecordedFolderStorage {
+    path: string;
+    total_bytes: number;
+    used_bytes: number;
+    free_bytes: number;
+}
+
+/** 録画フォルダごとのドライブの容量を表すインターフェイス (ローカル改造) */
+export interface IRecordedFoldersStorage {
+    recorded_folders: IRecordedFolderStorage[];
+}
+
 /** 過去ログコメントを表すインターフェース */
 export interface IJikkyoComment {
     time: number;
@@ -245,6 +258,25 @@ class Videos {
         // エラー処理
         if (response.type === 'error') {
             APIClient.showGenericError(response, '録画番組の検索に失敗しました。');
+            return null;
+        }
+
+        return response.data;
+    }
+
+
+    /**
+     * 録画フォルダごとに、フォルダがあるドライブの容量を取得する (ローカル改造)
+     * ビデオをみる画面で定期的に呼び出すため、エラーはスナックバーではなく画面内に表示する
+     * @returns 録画フォルダごとのドライブの容量 or 取得に失敗した場合は null
+     */
+    static async fetchStorage(): Promise<IRecordedFoldersStorage | null> {
+
+        // API リクエストを実行
+        const response = await APIClient.get<IRecordedFoldersStorage>('/videos/storage');
+
+        // エラー処理
+        if (response.type === 'error') {
             return null;
         }
 
