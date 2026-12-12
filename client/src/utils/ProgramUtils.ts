@@ -701,4 +701,64 @@ export class ProgramUtils {
             }
         }
     }
+
+
+    /**
+     * 番組タイトルから、話数・副題・放送枠の名前などを取り除いた作品名を取り出す
+     * 同じ作品の録画番組をまとめるために使う (例: 「<ノイタミナ>TVアニメ ホタルの嫁入り #06[字][解][デ]」→「ホタルの嫁入り」)
+     * 番組タイトルの付け方は放送局ごとに異なるため、取り出せるのはよくある形式の範囲に限られる
+     * @param title 番組タイトル (formatString() で整形済みのもの)
+     * @returns 作品名 (取り出せなかった場合は、記号を取り除いた番組タイトル)
+     */
+    static extractSeriesTitle(title: string): string {
+        let seriesTitle = title.trim();
+
+        // 先頭の番組の属性を表す記号 (例: [新]・[再]) を取り除く
+        // 初回だけ [新] が付くため、取り除いて 2 回目以降の回と同じ作品名にする
+        const attributePattern = /^(?:\[[^\]]{1,2}\][\s\u3000]*)+/;
+        seriesTitle = seriesTitle.replace(attributePattern, '');
+
+        // 先頭の放送枠の名前を取り除く (例: 【土曜ドラマ】・<ノイタミナ>・TVアニメ・アニメA・)
+        seriesTitle = seriesTitle.replace(/^【[^】]*】/, '');
+        seriesTitle = seriesTitle.replace(/^[<＜][^>＞]*[>＞]\s*/, '');
+        // 放送枠の名前の後ろに付いた番組の属性を表す記号 (例: 「<ノイタミナ>[新]」) も取り除く
+        seriesTitle = seriesTitle.replace(attributePattern, '');
+        // 「TVアニメ「作品名」特番」のような特番は、かぎ括弧の中を作品名とする
+        const specialProgram = seriesTitle.match(/^TVアニメ「([^」]+)」/);
+        if (specialProgram !== null) {
+            return specialProgram[1].trim();
+        }
+        seriesTitle = seriesTitle.replace(/^(?:TVアニメ|アニメ[A-Z]?)[・\s\u3000]/, '');
+
+        // 話数・副題・番組内容の区切り・番組の属性を表す記号 ([字] など) が最初に現れる位置で切る
+        // 【】は「貸した魔力は【リボ払い】で強制徴収」のように作品名の途中にも使われるため、空白の後に続く場合だけ区切りとして扱う
+        const separator = seriesTitle.match(/[#＃]\s*\d|第\d+話|[(（]\d+[)）]|[▽◆▼「[]|[\s\u3000]【/);
+        if (separator !== null && separator.index !== undefined && separator.index > 0) {
+            seriesTitle = seriesTitle.slice(0, separator.index);
+        }
+
+        // 作品名の後ろに空白を挟んで続く副題 (例: 「クローズアップ現代 がんになって…」) を取り除く
+        // 英単語どうしの空白 (例: 「てつりょー!meet with 鉄道むすめ」) では切らないよう、空白の前後の文字の種類で判断する
+        const isJapanese = (char: string) => /[぀-ヿ㐀-鿿ｦ-ﾟ！？]/.test(char);
+        const words = seriesTitle.split(/[\s\u3000]+/);
+        let result = words[0];
+        for (let index = 1; index < words.length; index++) {
+            const previousChar = result.slice(-1);
+            const nextChar = words[index].charAt(0);
+            // 前が日本語の文字なら、そこで作品名が終わっているとみなす (例: 「薬屋のひとりごと FRIDAY ANIME NIGHT」)
+            // 前が大文字の英字や数字だけの単語 (例: 「サイエンスZERO」) で、後ろが日本語の文字の場合も同様
+            const previousWord = result.split(/[^A-Za-z0-9]/).pop() ?? '';
+            if (isJapanese(previousChar) || (/^[A-Z0-9]+$/.test(previousWord) && isJapanese(nextChar))) {
+                break;
+            }
+            result = `${result} ${words[index]}`;
+        }
+
+        // 作品名が空になった場合は、番組タイトルをそのまま返す
+        result = result.replace(/[・、\s\u3000]+$/, '').trim();
+        if (result === '') {
+            return title.trim();
+        }
+        return result;
+    }
 }
