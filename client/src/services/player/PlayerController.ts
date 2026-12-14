@@ -384,7 +384,7 @@ class PlayerController {
             // 音量の初期値
             volume: 1.0,
             // 再生速度の設定 (x1.1 を追加)
-            playbackSpeed: [0.25, 0.5, 0.75, 1, 1.1, 1.25, 1.5, 1.75, 2],
+            playbackSpeed: [0.25, 0.5, 0.75, 1, 1.1, 1.25, 1.5, 1.75, 2, 4, 8],
             // シークバー上のハイライトマーカー（CM区間など）
             highlight: highlights.length > 0 ? highlights : undefined,
 
