@@ -266,4 +266,20 @@ router.beforeResolve((to, from, next) => {
     }
 });
 
+// 録画番組の再生画面から「戻る」で、再生画面を開く直前に表示していた画面 (検索の絞り込み・ページ・並び順を含む) に戻れるよう、
+// 再生画面へ移るときに直前の画面の URL を保持する (Watch/Header.vue で参照する)
+// ページを再読み込みしたときや、URL を直接開いたときは、初期値の /videos/ に戻る
+export let video_watch_back_path = '/videos/';
+router.afterEach((to, from, failure) => {
+    // 遷移がキャンセルされたときも afterEach は呼ばれるため、実際に再生画面を表示したときだけ保持する
+    if (failure) return;
+    // 録画番組の再生画面へ移ったときだけ保持する
+    if (to.path.startsWith('/videos/watch') === false) return;
+    // ページの読み込み直後の最初の遷移は、直前の画面がないため初期値のままにする
+    if (from.matched.length === 0) return;
+    // シリーズの別の回など、再生画面から別の録画の再生画面へ移ったときは、最初に再生画面を開いた画面を保持し続ける
+    if (from.path.startsWith('/videos/watch')) return;
+    video_watch_back_path = from.fullPath;
+});
+
 export default router;
