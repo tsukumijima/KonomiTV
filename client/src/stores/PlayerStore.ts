@@ -88,6 +88,8 @@ const usePlayerStore = defineStore('player', {
 
         // フルスクリーン状態かどうか
         is_fullscreen: false,
+        // ブラウザの全画面 API を使わず、字幕・コメントを含むプレイヤーを広げているか
+        is_pseudo_fullscreen: false,
 
         // Document Picture-in-Picture モードかどうか
         is_document_pip: false,
@@ -222,6 +224,7 @@ const usePlayerStore = defineStore('player', {
             this.recorded_program = structuredClone(IRecordedProgramDefault);
             this.is_virtual_keyboard_display = false;
             this.is_fullscreen = false;
+            this.is_pseudo_fullscreen = false;
             this.is_document_pip = false;
             this.is_control_display = true;
             this.is_panel_display = (() => {

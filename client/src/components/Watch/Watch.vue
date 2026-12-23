@@ -1,12 +1,20 @@
 <template>
     <div class="route-container">
-        <main class="watch-container" :class="{
+        <main ref="watchContainer" class="watch-container" :class="{
                 'watch-container--control-display': playerStore.is_control_display,
                 'watch-container--panel-display': Utils.isSmartphoneVertical() || Utils.isTabletVertical() ? true : playerStore.is_panel_display,
                 'watch-container--fullscreen': playerStore.is_fullscreen,
+                'watch-container--pseudo-fullscreen': playerStore.is_pseudo_fullscreen,
                 'watch-container--document-pip': playerStore.is_document_pip,
                 'watch-container--video': playback_mode === 'Video',
             }">
+            <button v-if="playerStore.is_pseudo_fullscreen" v-show="playerStore.is_control_display" class="pseudo-fullscreen-exit"
+                type="button" aria-label="全画面を終了" title="全画面を終了" @click.stop="exitPseudoFullscreen">
+                <svg class="pseudo-fullscreen-exit__icon" viewBox="0 0 24 24" aria-hidden="true" fill="none">
+                    <path d="M3 9h6V3M15 3v6h6M21 15h-6v6M9 21v-6H3"
+                        stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+            </button>
             <WatchNavigation />
             <div class="watch-content"
                  @mousemove="playerStore.event_emitter.emit('SetControlDisplayTimer', {event: $event, is_player_region_event: true})"
@@ -32,6 +40,7 @@ import LShapedScreenCropSettings from '@/components/Watch/LShapedScreenCropSetti
 import WatchNavigation from '@/components/Watch/Navigation.vue';
 import WatchPanel from '@/components/Watch/Panel.vue';
 import WatchPlayer from '@/components/Watch/Player.vue';
+import { CreatePseudoFullscreenLayout } from '@/services/player/PseudoFullscreenLayout';
 import usePlayerStore from '@/stores/PlayerStore';
 import useSettingsStore from '@/stores/SettingsStore';
 import Utils from '@/utils';
@@ -57,12 +66,37 @@ export default defineComponent({
         return {
             // ユーティリティをテンプレートで使えるように
             Utils: Object.freeze(Utils),
+            pseudoFullscreenCleanup: null as (() => void) | null,
         };
+    },
+    methods: {
+        // DPlayer の既存終了処理へ戻し、動画や再生位置はそのまま保つ。
+        exitPseudoFullscreen() {
+            const container = this.$refs.watchContainer as HTMLElement | undefined;
+            container?.querySelector<HTMLElement>('.dplayer-full-icon')?.click();
+        },
     },
     computed: {
         ...mapStores(usePlayerStore, useSettingsStore),
     },
     watch: {
+        // 視聴画面が存在する間だけスクロールを抑え、通常ページへ戻す際は解除する
+        'playerStore.is_pseudo_fullscreen': {
+            immediate: true,
+            handler(isPseudoFullscreen: boolean) {
+                document.documentElement.classList.toggle('watch-pseudo-fullscreen', isPseudoFullscreen);
+                this.pseudoFullscreenCleanup?.();
+                this.pseudoFullscreenCleanup = null;
+                if (isPseudoFullscreen) {
+                    this.$nextTick(() => {
+                        if (!this.playerStore.is_pseudo_fullscreen) return;
+                        this.pseudoFullscreenCleanup?.();
+                        const container = this.$refs.watchContainer as HTMLElement | undefined;
+                        if (container) this.pseudoFullscreenCleanup = CreatePseudoFullscreenLayout(container);
+                    });
+                }
+            },
+        },
         // 前回視聴画面を開いた際にパネルが表示されていたかどうかを随時保存する
         'playerStore.is_panel_display': {
             handler() {
@@ -94,6 +128,10 @@ export default defineComponent({
     // 終了前に実行
     beforeUnmount() {
 
+        this.pseudoFullscreenCleanup?.();
+        this.pseudoFullscreenCleanup = null;
+        document.documentElement.classList.remove('watch-pseudo-fullscreen');
+
         // PlayerStore に視聴画面を閉じたことを伝える
         this.playerStore.stopWatching();
 
@@ -107,6 +145,110 @@ export default defineComponent({
 </script>
 <style lang="scss">
 
+// Safari のブラウザ UI は残し、現在表示可能な領域にプレイヤー全体を収める
+html.watch-pseudo-fullscreen,
+html.watch-pseudo-fullscreen body {
+    overflow: hidden !important;
+    overscroll-behavior: none;
+}
+
+.watch-container.watch-container--fullscreen.watch-container--pseudo-fullscreen {
+    position: fixed;
+    top: var(--pseudo-top, 0px);
+    left: var(--pseudo-left, 0px);
+    z-index: 1000;
+    box-sizing: border-box;
+    min-width: 0 !important;
+    min-height: 0 !important;
+    width: var(--pseudo-width, 100%) !important;
+    height: var(--pseudo-height, 100dvh) !important;
+    // 横向き iPhone では下端の Home Indicator 分の余白を取らず、映像を画面の高さいっぱいに表示する
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) 0px env(safe-area-inset-left);
+    background: rgb(var(--v-theme-black));
+    transition: none;
+
+    // パネルの保存済み表示設定は変えず、この表示中だけ映像領域を優先する
+    .watch-navigation, .watch-panel {
+        display: none !important;
+    }
+    .watch-content, .watch-player, .watch-player__dplayer {
+        width: 100%;
+        height: 100%;
+        min-height: 0;
+        aspect-ratio: auto;
+    }
+    .watch-content {
+        flex: 1;
+    }
+}
+
+// 縦長 viewport のときだけ外側コンテナを一度回転し、字幕・情報・操作 UI をまとめて配置する。
+.watch-container.watch-container--fullscreen.watch-container--pseudo-fullscreen[data-pseudo-rotated="true"] {
+    transform: rotate(90deg);
+    transform-origin: top left;
+    padding: env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left) env(safe-area-inset-top);
+
+    // 回転中は画面の向きが縦のままのため、スマホ縦画面向けのスタイルが横長のプレイヤーにも適用される
+    // シークバーは、スマホ縦画面向けのプレイヤーの下辺ではなく、横画面と同じく操作ボタンの上に配置する
+    .watch-player__dplayer.dplayer-mobile .dplayer-controller .dplayer-bar-wrap {
+        left: auto !important;
+        bottom: 51px !important;
+        z-index: auto;
+    }
+    // 設定パネルのカバーは、スマホ縦画面で画面下部に重ねて表示する設定パネル用のため非表示にする
+    // 全画面では設定パネルはプレイヤー内に表示され、カバーが上に重なるとタップを受け取ってしまう
+    .watch-player__dplayer-setting-cover {
+        display: none;
+    }
+}
+
+// 端末の縮小表示でもタップしやすい、独立した終了ボタン。
+.pseudo-fullscreen-exit {
+    position: absolute;
+    top: calc(env(safe-area-inset-top) + var(--pseudo-exit-size, 48px) * 1.25);
+    right: calc(env(safe-area-inset-right) + var(--pseudo-exit-size, 48px) * .25);
+    z-index: 20;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: var(--pseudo-exit-size, 48px);
+    height: var(--pseudo-exit-size, 48px);
+    padding: 0;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: rgb(var(--v-theme-text));
+    opacity: .8;
+    line-height: 1;
+    cursor: pointer;
+    touch-action: manipulation;
+    &:hover, &:focus-visible { opacity: 1; background: rgba(255, 255, 255, .08); }
+    &:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+    &__icon {
+        width: calc(var(--pseudo-exit-size, 48px) * .5);
+        height: calc(var(--pseudo-exit-size, 48px) * .5);
+        filter: drop-shadow(0 1px 2px rgba(0, 0, 0, .65));
+    }
+}
+
+[data-pseudo-rotated="true"] .pseudo-fullscreen-exit {
+    top: calc(env(safe-area-inset-right) + var(--pseudo-exit-size, 48px) * 1.25);
+    right: calc(env(safe-area-inset-bottom) + var(--pseudo-exit-size, 48px) * .25);
+}
+
+.pseudo-rotated-range {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    min-height: 20px;
+    margin: 0;
+    z-index: 2;
+    opacity: .001;
+    cursor: pointer;
+    &:focus-visible { opacity: 1; outline: 2px solid currentColor; }
+    &[hidden] { display: none !important; }
+}
 // 上書きしたいスタイル
 
 // コントロール表示時
@@ -241,8 +383,20 @@ export default defineComponent({
             }
         }
     }
+    // 全画面時もナビゲーションの代わりに「戻る」ボタンを表示し、一覧へ戻れるようにする
     .watch-header__back-icon {
-        display: none !important;
+        display: flex !important;
+        position: relative !important;
+        align-items: center;
+        justify-content: center;
+        flex-shrink: 0;
+        width: 40px;
+        height: 40px;
+        left: -8px;
+        padding: 6px;
+        margin-right: -3px;
+        border-radius: 50%;
+        color: rgb(var(--v-theme-text));
     }
 }
 
@@ -356,9 +510,15 @@ export default defineComponent({
     // 映像の左右の黒い余白と背景色を合わせる
     @include tablet-horizontal {
         border-bottom: env(safe-area-inset-bottom) solid rgb(var(--v-theme-black));
+        // 横画面ではカメラ (ノッチ / Dynamic Island) を避けるため左の Safe Area 分の余白を空ける
+        // 右側は番組情報パネル側なので余白を空けず、その分を映像の表示領域に回す
+        border-left: env(safe-area-inset-left) solid rgb(var(--v-theme-black));
     }
     @include smartphone-horizontal {
         border-bottom: env(safe-area-inset-bottom) solid rgb(var(--v-theme-black));
+        // 横画面ではカメラ (ノッチ / Dynamic Island) を避けるため左の Safe Area 分の余白を空ける
+        // 右側は番組情報パネル側なので余白を空けず、その分を映像の表示領域に回す
+        border-left: env(safe-area-inset-left) solid rgb(var(--v-theme-black));
     }
 }
 
