@@ -15,9 +15,11 @@
                 </div>
             </h2>
             <div class="recorded-program-list__actions" :class="{'recorded-program-list__actions--mylist': forMylist}">
+                <!-- 並び順の左に配置する操作 (録画番組一覧の表示方法の切り替えなど) -->
+                <slot name="actions"></slot>
                 <v-select v-if="!hideSort"
                     v-model="sort_order"
-                    :items="forMylist ? [
+                    :items="sortItems ?? (forMylist ? [
                         { title: '追加が新しい順', value: 'mylist_added_desc' },
                         { title: '追加が古い順', value: 'mylist_added_asc' },
                         { title: '録画が新しい順', value: 'recorded_desc' },
@@ -27,7 +29,7 @@
                         { title: '古い順', value: 'asc' },
                         { title: 'ファイル名昇順', value: 'file_path_asc' },
                         { title: 'ファイル名降順', value: 'file_path_desc' },
-                    ]"
+                    ])"
                     item-title="title"
                     item-value="value"
                     class="recorded-program-list__sort"
@@ -67,13 +69,16 @@
                 </div>
             </div>
             <div class="recorded-program-list__grid-content">
-                <RecordedProgram v-for="program in displayPrograms" :key="program.id" :program="program"
-                    :forMylist="forMylist" :forWatchedHistory="forWatchedHistory" :forOffline="forOffline"
-                    :offlineVideo="offlineVideos?.find(video => video.video_id === program.id) ?? null"
-                    :offlineDownloadJob="getOfflineDownloadJob(program.id)"
-                    @deleted="handleProgramDeleted"
-                    @cancelOfflineJob="jobID => $emit('cancelOfflineJob', jobID)"
-                    @dismissOfflineJob="jobID => $emit('dismissOfflineJob', jobID)" />
+                <!-- 録画番組の代わりにシリーズなどを並べるときは、items スロットで中身を差し替える -->
+                <slot name="items">
+                    <RecordedProgram v-for="program in displayPrograms" :key="program.id" :program="program"
+                        :forMylist="forMylist" :forWatchedHistory="forWatchedHistory" :forOffline="forOffline"
+                        :offlineVideo="offlineVideos?.find(video => video.video_id === program.id) ?? null"
+                        :offlineDownloadJob="getOfflineDownloadJob(program.id)"
+                        @deleted="handleProgramDeleted"
+                        @cancelOfflineJob="jobID => $emit('cancelOfflineJob', jobID)"
+                        @dismissOfflineJob="jobID => $emit('dismissOfflineJob', jobID)" />
+                </slot>
             </div>
         </div>
         <div class="recorded-program-list__pagination" v-if="!hidePagination && displayTotal > 0">
@@ -108,6 +113,8 @@ const props = withDefaults(defineProps<{
     total: number;
     page?: number;
     sortOrder?: SortOrder | MylistSortOrder;
+    // 並び順の選択肢 (指定しない場合は、録画番組一覧かマイリストの選択肢を表示する)
+    sortItems?: {title: string; value: SortOrder | MylistSortOrder}[];
     hideHeader?: boolean;
     hideSort?: boolean;
     hidePagination?: boolean;
@@ -127,6 +134,7 @@ const props = withDefaults(defineProps<{
 }>(), {
     page: 1,
     sortOrder: 'desc',
+    sortItems: undefined,
     hideHeader: false,
     hideSort: false,
     hidePagination: false,
@@ -146,12 +154,13 @@ const props = withDefaults(defineProps<{
 });
 
 // Emits
-defineEmits<{
+const emit = defineEmits<{
     (e: 'update:page', page: number): void;
     (e: 'update:sortOrder', order: SortOrder | MylistSortOrder): void;
     (e: 'more'): void;
     (e: 'cancelOfflineJob', jobID: string): void;
     (e: 'dismissOfflineJob', jobID: string): void;
+    (e: 'deleted', id: number): void;
 }>();
 
 // 現在のページ番号
@@ -191,6 +200,8 @@ const handleProgramDeleted = (id: number) => {
     displayPrograms.value = displayPrograms.value.filter(program => program.id !== id);
     // 合計数を1減らす
     displayTotal.value--;
+    // 取得済みの録画番組を保持している親コンポーネントにも、削除されたことを伝える
+    emit('deleted', id);
 };
 
 /** 一覧に表示する保存ジョブを取得する */

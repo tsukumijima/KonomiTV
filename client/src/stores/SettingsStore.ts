@@ -62,6 +62,7 @@ export interface ILocalClientSettings extends IClientSettings {
         created_at: number;
         updated_at: number;
     }[];
+    video_programs_view_mode: 'Program' | 'Series';
     lshaped_screen_crop_enabled: boolean;
     lshaped_screen_crop_zoom_level: number;
     lshaped_screen_crop_x_position: number;
@@ -166,6 +167,9 @@ export const ILocalClientSettingsDefault: ILocalClientSettings = {
     mylist: [],
     // 「ビデオをみる」の視聴履歴
     watched_history: [],
+    // 録画番組一覧の表示方法 (録画ごと / シリーズごと) (同期無効)
+    // シリーズごとの表示は番組タイトルから取り出した作品名でまとめる、クライアントだけで完結する表示のため、サーバー設定同期の対象に加えない
+    video_programs_view_mode: 'Program',
 
     // ***** L字画面のクロップ設定 *****
 
@@ -373,6 +377,7 @@ export const SYNCABLE_SETTINGS_KEYS: (keyof IClientSettings)[] = [
     'saved_twitter_hashtags',
     'mylist',
     'watched_history',
+    // video_programs_view_mode: 同期無効
     // lshaped_screen_crop_enabled: 同期無効
     // lshaped_screen_crop_zoom_level: 同期無効
     // lshaped_screen_crop_x_position: 同期無効

@@ -1,7 +1,7 @@
 
 import APIClient from  '@/services/APIClient';
 import { IChannel } from '@/services/Channels';
-import Utils, { CommentUtils } from '@/utils';
+import Utils, { CommentUtils, ProgramUtils } from '@/utils';
 
 /** ソート順序を表す型 (desc / asc は番組の開始時刻順、file_path_asc / file_path_desc は録画ファイルのパスの自然順) */
 export type SortOrder = 'desc' | 'asc' | 'file_path_asc' | 'file_path_desc';
@@ -249,6 +249,55 @@ class Videos {
         }
 
         return response.data;
+    }
+
+
+    /**
+     * 指定した作品名の録画番組をすべて取得する
+     * 作品名で録画番組を検索し、検索結果から番組タイトルから取り出した作品名が一致するものだけを残す
+     * (検索は部分一致のため、「ニュース」で「ニュースウオッチ9」も見つかるが、作品名が異なるので除外される)
+     * @param series_title 作品名 (ProgramUtils.extractSeriesTitle() で取り出したもの)
+     * @returns 放送日時の古い順に並んだ録画番組のリスト or 取得に失敗した場合は null
+     */
+    static async fetchSeriesVideos(series_title: string): Promise<IRecordedProgram[] | null> {
+
+        // 検索結果は 30 件ずつのページに分かれて返るため、1 ページ目で総数を確認してから残りのページを取得する
+        // サーバーに負荷をかけすぎないよう、残りのページは 4 ページずつ並行して取得する
+        const first_page = await Videos.searchVideos(series_title, 'asc', 1);
+        if (first_page === null) {
+            return null;
+        }
+        const search_results = [...first_page.recorded_programs];
+        const page_count = Math.ceil(first_page.total / 30);
+        for (let page = 2; page <= page_count; page += 4) {
+            const pages: number[] = [];
+            for (let offset = 0; offset < 4 && page + offset <= page_count; offset++) {
+                pages.push(page + offset);
+            }
+            const results = await Promise.all(pages.map((target_page) => Videos.searchVideos(series_title, 'asc', target_page)));
+            for (const result of results) {
+                if (result === null) {
+                    return null;
+                }
+                search_results.push(...result.recorded_programs);
+            }
+        }
+
+        // 作品名が一致する録画番組だけを残す
+        // 取得の途中で録画が増減するとページの境目がずれ、同じ録画番組が 2 回含まれることがあるため、ID で重複を除く
+        const programs: IRecordedProgram[] = [];
+        const program_ids = new Set<number>();
+        for (const program of search_results) {
+            if (program_ids.has(program.id)) {
+                continue;
+            }
+            program_ids.add(program.id);
+            if (ProgramUtils.extractSeriesTitle(program.title) === series_title) {
+                programs.push(program);
+            }
+        }
+
+        return programs;
     }
 
 
