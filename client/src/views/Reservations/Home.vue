@@ -27,6 +27,9 @@
                         :emptySubMessage="'番組表から録画予約を追加できます。'"
                         @more="$router.push('/reservations/all')"
                         @delete="handleReservationDeleted" />
+                    <!-- キーワード自動予約セクション (EDCB バックエンドの場合のみ利用できる) -->
+                    <ReservationConditionList ref="reservationConditionList" v-if="isEDCBBackend"
+                        @changed="handleReservationConditionChanged" />
                     <!-- 予約数ランキングセクション -->
                     <ToruRanking ref="toruRanking"
                         :limit="10"
@@ -40,15 +43,17 @@
 </template>
 <script lang="ts" setup>
 
-import { onMounted, ref, onUnmounted } from 'vue';
+import { computed, onMounted, ref, onUnmounted } from 'vue';
 
 import Breadcrumbs from '@/components/Breadcrumbs.vue';
 import HeaderBar from '@/components/HeaderBar.vue';
 import Navigation from '@/components/Navigation.vue';
+import ReservationConditionList from '@/components/Reservations/ReservationConditionList.vue';
 import ReservationList from '@/components/Reservations/ReservationList.vue';
 import ToruRanking from '@/components/Reservations/ToruRanking.vue';
 import SPHeaderBar from '@/components/SPHeaderBar.vue';
 import Reservations, { IReservation } from '@/services/Reservations';
+import useServerSettingsStore from '@/stores/ServerSettingsStore';
 import { dayjs } from '@/utils';
 
 // 放送が近い録画予約のリスト
@@ -59,6 +64,13 @@ const isLoading = ref(true);
 
 // 予約数ランキングのコンポーネントの参照
 const toruRanking = ref<InstanceType<typeof ToruRanking>>();
+
+// キーワード自動予約の一覧のコンポーネントの参照
+const reservationConditionList = ref<InstanceType<typeof ReservationConditionList>>();
+
+// キーワード自動予約は EDCB の API から取得するため、EDCB バックエンドの場合のみ表示する
+const serverSettingsStore = useServerSettingsStore();
+const isEDCBBackend = computed(() => serverSettingsStore.is_loaded === true && serverSettingsStore.server_settings.general.backend === 'EDCB');
 
 // 自動更新用の interval ID を保持
 const autoRefreshInterval = ref<number | null>(null);
@@ -99,6 +111,10 @@ const fetchUpcomingReservations = async () => {
 // セクションの更新関数を管理するオブジェクト
 const sectionUpdaters = {
     upcomingReservations: fetchUpcomingReservations,
+    // キーワード自動予約の一覧は、表示していない (EDCB バックエンドでない) 場合は何もしない
+    reservationConditions: async () => {
+        await reservationConditionList.value?.fetchConditions();
+    },
 } as const;
 
 // 全セクションの更新を実行
@@ -122,6 +138,13 @@ const handleReservationDeleted = (deleted_reservation_id: number) => {
     void toruRanking.value?.updateReservations();
 };
 
+// キーワード自動予約の有効・無効の切り替えや削除で、録画予約が追加・削除された時の処理
+const handleReservationConditionChanged = () => {
+    updateAllSections();
+    // 追加・削除された録画予約の番組が予約数ランキングにも含まれる場合に備えて、ランキング側の録画予約済みの表示も更新する
+    void toruRanking.value?.updateReservations();
+};
+
 // 自動更新を開始
 const startAutoRefresh = () => {
     if (autoRefreshInterval.value === null) {
@@ -142,6 +165,8 @@ const stopAutoRefresh = () => {
 
 // 開始時に実行
 onMounted(() => {
+    // キーワード自動予約のセクションを表示するかどうかの判定に、サーバー設定のバックエンドの種類を使う
+    void serverSettingsStore.fetchServerSettingsOnce();
     startAutoRefresh();
 });
 
@@ -185,8 +210,8 @@ onUnmounted(() => {
 
 
     // セクション間の余白は、ビデオをみるのホームに合わせる
-    :deep(.reservation-list) {
-        & + .reservation-list {
+    :deep(.reservation-list), :deep(.reservation-condition-list) {
+        & + .reservation-list, & + .reservation-condition-list {
             margin-top: 28px;
             @include smartphone-vertical {
                 margin-top: 16px;
