@@ -1,4 +1,5 @@
 
+import asyncio
 import os
 import time
 from pathlib import Path
@@ -12,21 +13,31 @@ from app.metadata.RecordedScanTask import RecordedScanTask
 from app.models.RecordedVideo import RecordedVideo
 
 
-async def test_missed_recordings_are_forwarded_to_the_normal_file_handler(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    folder = tmp_path.resolve()
+@pytest.fixture
+def recorded_files(tmp_path: Path) -> tuple[Path, Path]:
+    folder = tmp_path.resolve() / 'recorded'
+    folder.mkdir()
+    linked_target = folder.parent / 'elsewhere.ts'
     old = time.time() - RecordedScanTask.RECORDING_MAX_AGE_SECONDS - 60
-    for name in ('original.ts', 'converted.hevc.ts', 'registered.ts', 'excluded/ignored.ts', 'unfinished.ts.partial'):
-        file = folder / name
+    for file in [
+        linked_target,
+        *(folder / name for name in
+          ('original.ts', 'converted.hevc.ts', 'registered.ts', 'excluded/ignored.ts', 'unfinished.ts.partial', 'alias')),
+    ]:
         file.parent.mkdir(exist_ok=True)
         file.write_bytes(b'recording')
         os.utime(file, (old, old))
     (folder / 'recent.ts').write_bytes(b'growing')
     (folder / 'empty.ts').touch()
     os.utime(folder / 'empty.ts', (old, old))
+    return folder, linked_target
 
+
+async def test_missed_recordings_are_forwarded_to_the_normal_file_handler(
+    recorded_files: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    folder, linked_target = recorded_files
     task = object.__new__(RecordedScanTask)
     task.recorded_folders = [anyio.Path(folder)]
     monkeypatch.setattr(task, '_is_running', True, raising=False)
@@ -36,15 +47,25 @@ async def test_missed_recordings_are_forwarded_to_the_normal_file_handler(
         exclude_scan_paths=[str(folder / 'excluded')],
     )), raising=False)
     monkeypatch.setattr(RecordedScanTask, 'MISSED_RECORDING_CHECK_INTERVAL_SECONDS', 0)
-    handle_change = AsyncMock()
-    monkeypatch.setattr(task, '_RecordedScanTask__handleFileChange', handle_change)
+    async def ResolvePath(path: anyio.Path) -> anyio.Path:
+        if path.name == 'alias':
+            return anyio.Path(linked_target)
+        return path
+
+    monkeypatch.setattr(task, 'resolveRecordedPath', ResolvePath)
 
     scans = 0
+
+    async def HandleChange(path: anyio.Path, *, original_file_path: anyio.Path) -> bool:
+        return not (path.name == 'original.ts' and scans == 1)
+
+    handle_change = AsyncMock(side_effect=HandleChange)
+    monkeypatch.setattr(task, '_RecordedScanTask__handleFileChange', handle_change)
 
     async def RegisteredPaths(*args: object, **kwargs: object) -> list[str]:
         nonlocal scans
         scans += 1
-        if scans == 2:
+        if scans == 3:
             monkeypatch.setattr(task, '_is_running', False)
         return [str(folder / 'registered.ts')]
 
@@ -52,9 +73,31 @@ async def test_missed_recordings_are_forwarded_to_the_normal_file_handler(
 
     await getattr(task, '_RecordedScanTask__checkMissedRecordings')()
 
-    assert scans == 2
-    assert handle_change.await_count == 2
+    assert scans == 3
+    assert handle_change.await_count == 4
     handle_change.assert_has_awaits([
-        call(anyio.Path(folder / name), original_file_path=anyio.Path(folder / name))
-        for name in ('original.ts', 'converted.hevc.ts')
+        call(anyio.Path(folder / 'original.ts'), original_file_path=anyio.Path(folder / 'original.ts')),
+        call(anyio.Path(folder / 'original.ts'), original_file_path=anyio.Path(folder / 'original.ts')),
+        call(anyio.Path(folder / 'converted.hevc.ts'), original_file_path=anyio.Path(folder / 'converted.hevc.ts')),
+        call(anyio.Path(linked_target), original_file_path=anyio.Path(folder / 'alias')),
     ], any_order=True)
+
+
+async def test_recording_handler_reports_transient_database_error(
+    recorded_files: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    folder, _ = recorded_files
+    task = object.__new__(RecordedScanTask)
+    monkeypatch.setattr(task, '_recording_files', {}, raising=False)
+    monkeypatch.setattr(task, '_file_locks', {}, raising=False)
+    monkeypatch.setattr(task, '_file_locks_dict_lock', asyncio.Lock(), raising=False)
+    query = AsyncMock(side_effect=RuntimeError('Temporary database failure'))
+
+    def Filter(**kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(values=query)
+
+    monkeypatch.setattr(RecordedVideo, 'filter', Filter)
+
+    assert await getattr(task, '_RecordedScanTask__handleFileChange')(anyio.Path(folder / 'original.ts')) is False
+    query.assert_awaited_once()
