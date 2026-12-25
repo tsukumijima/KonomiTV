@@ -793,7 +793,8 @@ async def VideosStorageAPI() -> schemas.RecordedFoldersStorage:
     """
 
     recorded_folders: list[schemas.RecordedFolderStorage] = []
-    for recorded_folder in Config().video.recorded_folders:
+    config = Config()
+    for recorded_folder in config.video.recorded_folders:
 
         # ネットワークドライブなどで応答に時間がかかってもイベントループを止めないよう、別スレッドで取得する
         ## 録画フォルダに一時的にアクセスできない場合は、そのフォルダだけを除外して残りのフォルダの容量を返す
@@ -809,6 +810,14 @@ async def VideosStorageAPI() -> schemas.RecordedFoldersStorage:
             used_bytes = disk_usage.used,
             free_bytes = disk_usage.free,
         ))
+
+    # 録画フォルダが設定されているのに1件も容量を取得できなかった場合は、録画フォルダが未設定の場合と区別できるようエラーを返す
+    if len(config.video.recorded_folders) > 0 and len(recorded_folders) == 0:
+        logging.error('[VideosStorageAPI] Failed to get disk usage of all recorded folders.')
+        raise HTTPException(
+            status_code = status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail = 'Failed to get disk usage of all recorded folders',
+        )
 
     return schemas.RecordedFoldersStorage(recorded_folders=recorded_folders)
 
