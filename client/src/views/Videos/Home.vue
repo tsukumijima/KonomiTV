@@ -306,7 +306,7 @@ onUnmounted(() => {
             color: rgb(var(--v-theme-text-darken-1));
         }
 
-        &__folder + &__folder {
+        &__folder + .videos-storage__folder {
             margin-top: 10px;
         }
 
@@ -316,20 +316,32 @@ onUnmounted(() => {
             gap: 6px;
             font-size: 13.5px;
             color: rgb(var(--v-theme-text-darken-1));
+            @include smartphone-vertical {
+                flex-wrap: wrap;
+            }
+            svg {
+                flex-shrink: 0;
+            }
         }
 
         &__label {
             flex-shrink: 0;
         }
 
+        // 似た名前の録画フォルダを見分けられるよう、長いパスは省略せずに折り返して全体を表示する
         &__path {
-            overflow: hidden;
-            white-space: nowrap;
-            text-overflow: ellipsis;
             min-width: 0;
+            overflow-wrap: anywhere;
+            // 横幅の狭いスマホの縦画面では、空き容量の下の行に幅いっぱいで表示する
+            @include smartphone-vertical {
+                order: 1;
+                flex-basis: 100%;
+                font-size: 12px;
+            }
         }
 
         &__value {
+            flex-shrink: 0;
             margin-left: auto;
             white-space: nowrap;
             strong {
@@ -353,10 +365,10 @@ onUnmounted(() => {
         }
 
         // 空き容量が全体の 10% を切ったら赤色で表示する
-        &__folder--low &__value strong {
+        &__folder--low .videos-storage__value strong {
             color: rgb(var(--v-theme-error));
         }
-        &__folder--low &__bar-used {
+        &__folder--low .videos-storage__bar-used {
             background: rgb(var(--v-theme-error));
         }
     }
