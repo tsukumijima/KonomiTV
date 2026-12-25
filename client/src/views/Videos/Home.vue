@@ -112,6 +112,9 @@ const storage = ref<IRecordedFoldersStorage | null | undefined>(undefined);
 // 自動更新用の interval ID を保持
 const autoRefreshInterval = ref<number | null>(null);
 
+// ページを離れたかどうか
+let isUnmounted = false;
+
 // 自動更新の間隔 (ミリ秒)
 const AUTO_REFRESH_INTERVAL = 30 * 1000;  // 30秒
 
@@ -241,11 +244,18 @@ onMounted(async () => {
     // 事前にログイン状態を同期（トークンがあればユーザー情報を取得）
     const userStore = useUserStore();
     await userStore.fetchUser();
+
+    // ログイン状態の同期を待っている間にページを離れた場合は、自動更新を開始せずに終了する
+    // コンポーネントのクリーンアップはすでに終わっているため、ここで開始すると自動更新が動き続けてしまう
+    if (isUnmounted === true) {
+        return;
+    }
     startAutoRefresh();
 });
 
 // コンポーネントのクリーンアップ
 onUnmounted(() => {
+    isUnmounted = true;
     stopAutoRefresh();
 });
 
