@@ -122,6 +122,9 @@ class RecordedScanTask:
     # 付け替えを保留している録画ファイルの元のファイルを見回る間隔 (秒)
     PENDING_MOVE_CHECK_INTERVAL_SECONDS: ClassVar[int] = 60
 
+    # ファイルシステムの変更通知が届かなかった録画を見回る間隔
+    MISSED_RECORDING_CHECK_INTERVAL_SECONDS: ClassVar[int] = 300
+
     # 既知のハッシュ衝突が発生しうる file_hash の集合
     KNOWN_COLLISION_FILE_HASHES: ClassVar[set[str]] = {
         'd1dd210d6b1312cb342b56d02bd5e651',
@@ -245,6 +248,8 @@ class RecordedScanTask:
                 self.runBatchScan(),
                 # 録画フォルダの監視を開始
                 self.watchRecordedFolders(),
+                # ファイルシステムの変更監視とは独立して、通知漏れを補う
+                self.__checkMissedRecordings(),
             )
         except asyncio.CancelledError:
             raise
@@ -252,6 +257,69 @@ class RecordedScanTask:
             logging.error('Error in RecordedScanTask:', exc_info=ex)
         finally:
             self._is_running = False
+
+
+    async def __checkMissedRecordings(self) -> None:
+        """変更通知が届かなかった録画を、通常のファイル変更処理に渡す。"""
+
+        if not self.recorded_folders:
+            return
+
+        exclude_scan_paths = [
+            self.__normalizePathForPrefixMatch(pattern)
+            for pattern in self.config.video.exclude_scan_paths
+            if type(pattern) is str and pattern.strip() != ''
+        ]
+        attempted_files: dict[anyio.Path, tuple[int, int]] = {}
+        while self._is_running:
+            await asyncio.sleep(self.MISSED_RECORDING_CHECK_INTERVAL_SECONDS)
+            if self.batch_scan_status.is_running:
+                continue
+
+            try:
+                now = datetime.now(tz=JST)
+                registered_paths = set(cast(list[str], await RecordedVideo.all().values_list('file_path', flat=True)))
+                current_files: dict[anyio.Path, tuple[int, int]] = {}
+                for folder in self.recorded_folders:
+                    async for original_path in folder.rglob('*'):
+                        if (original_path.name.startswith('._') or
+                            original_path.suffix.lower() not in self.SCAN_TARGET_EXTENSIONS or
+                            str(original_path) in registered_paths or
+                            self.__normalizePathForPrefixMatch(str(original_path)).startswith(tuple(exclude_scan_paths))):
+                            continue
+                        file_path = await self.resolveRecordedPath(original_path)
+                        if (str(file_path) in registered_paths or
+                            file_path.suffix.lower() not in self.SCAN_TARGET_EXTENSIONS or
+                            file_path in current_files or
+                            file_path in self._recording_files or
+                            self.__normalizePathForPrefixMatch(str(file_path)).startswith(tuple(exclude_scan_paths))):
+                            continue
+                        try:
+                            file_stat = await file_path.stat()
+                            if file_stat.st_size == 0 or not await file_path.is_file():
+                                continue
+                        except OSError:
+                            # ファイルが消えたり、録画フォルダに一時的にアクセスできない場合は次回に任せる
+                            continue
+
+                        signature = (file_stat.st_size, file_stat.st_mtime_ns)
+                        current_files[file_path] = signature
+                        # 通知が通常どおり届く猶予を設け、録画・コピー中の可能性があるファイルは次回に回す
+                        last_modified = datetime.fromtimestamp(file_stat.st_mtime, tz=JST)
+                        if ((now - last_modified).total_seconds() <= self.RECORDING_MAX_AGE_SECONDS or
+                            attempted_files.get(file_path) == signature or
+                            self.batch_scan_status.is_running):
+                            continue
+                        attempted_files[file_path] = signature
+                        logging.info(f'{file_path}: Recovering an unregistered recording missed by the file watcher.')
+                        await self.__handleFileChange(file_path, original_file_path=original_path)
+
+                attempted_files = {
+                    path: signature for path, signature in attempted_files.items()
+                    if current_files.get(path) == signature
+                }
+            except Exception as ex:
+                logging.error('Error checking for unregistered recordings:', exc_info=ex)
 
 
     async def runBatchScan(self) -> None:
