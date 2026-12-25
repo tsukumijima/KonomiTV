@@ -4,6 +4,7 @@ import hashlib
 import json
 import pathlib
 import re
+import shutil
 from datetime import datetime
 from email.utils import parsedate
 from typing import Annotated, Any, Literal, cast
@@ -28,6 +29,7 @@ from starlette.datastructures import Headers
 from tortoise import connections
 
 from app import logging, schemas
+from app.config import Config
 from app.constants import STATIC_DIR, THUMBNAILS_DIR
 from app.metadata.RecordedScanTask import RecordedScanTask
 from app.metadata.ThumbnailGenerator import ThumbnailGenerator
@@ -49,6 +51,10 @@ router = APIRouter(
 
 # ページングで一度に取得する録画番組の数
 PAGE_SIZE = 30
+
+# 録画フォルダごとの、ドライブの容量を取得している asyncio.Task インスタンス (キーは録画フォルダのパス)
+## 応答しないネットワークドライブがあっても、1つの録画フォルダにつき1つのスレッドだけを使うよう、実行中の取得処理を API リクエスト間で共有する
+disk_usage_tasks: dict[str, asyncio.Task[schemas.RecordedFolderStorage]] = {}
 
 
 async def ConvertRowToRecordedProgram(row: dict[str, Any]) -> schemas.RecordedProgram:
@@ -776,6 +782,59 @@ async def VideosSearchAPI(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail='Failed to execute raw SQL query',
         )
+
+
+@router.get(
+    '/storage',
+    summary = '録画フォルダ容量 API',
+    response_description = '録画フォルダごとの、フォルダがあるドライブの容量。',
+    response_model = schemas.RecordedFoldersStorage,
+)
+async def VideosStorageAPI() -> schemas.RecordedFoldersStorage:
+    """
+    録画フォルダごとに、フォルダがあるドライブの全体の容量・使用済みの容量・空き容量を取得する。<br>
+    録画をあとどれくらい保存できるかを、ビデオをみる画面で確認できるようにするために使う。
+    """
+
+    # 録画フォルダがあるドライブの容量を取得する (同期 I/O が発生するため別スレッドで実行する)
+    def GetRecordedFolderStorage(path: str) -> schemas.RecordedFolderStorage:
+        disk_usage = shutil.disk_usage(path)
+        return schemas.RecordedFolderStorage(
+            path = path,
+            total_bytes = disk_usage.total,
+            used_bytes = disk_usage.used,
+            free_bytes = disk_usage.free,
+        )
+
+    recorded_folders: list[schemas.RecordedFolderStorage] = []
+    config = Config()
+    for recorded_folder in config.video.recorded_folders:
+
+        # ネットワークドライブなどで応答に時間がかかってもイベントループを止めないよう、別スレッドで取得する
+        ## 同じ録画フォルダの容量をすでに取得している最中であれば、新しいスレッドを使わずにその結果を待つ
+        ## asyncio.to_thread() が使うスレッドプールはパスワードの照合などと共通のため、応答を待つスレッドが溜まるとログインまで待たされてしまう
+        disk_usage_task = disk_usage_tasks.get(str(recorded_folder))
+        if disk_usage_task is None or disk_usage_task.done():
+            disk_usage_task = asyncio.create_task(asyncio.to_thread(GetRecordedFolderStorage, str(recorded_folder)))
+            disk_usage_tasks[str(recorded_folder)] = disk_usage_task
+
+        # 一部のリクエストが途中でキャンセルされても、ほかのリクエストが同じ結果を待ち続けられるよう asyncio.shield() で保護する
+        ## 録画フォルダに一時的にアクセスできない場合は、そのフォルダだけを除外して残りのフォルダの容量を返す
+        try:
+            recorded_folders.append(await asyncio.shield(disk_usage_task))
+        except OSError as ex:
+            logging.warning(f'[VideosStorageAPI] Failed to get disk usage of {recorded_folder}:', exc_info=ex)
+            continue
+
+    # 録画フォルダが設定されているのに1件も容量を取得できなかった場合は、録画フォルダが未設定の場合と区別できるようエラーを返す
+    if len(config.video.recorded_folders) > 0 and len(recorded_folders) == 0:
+        logging.error('[VideosStorageAPI] Failed to get disk usage of all recorded folders.')
+        raise HTTPException(
+            status_code = status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail = 'Failed to get disk usage of all recorded folders',
+        )
+
+    return schemas.RecordedFoldersStorage(recorded_folders=recorded_folders)
 
 
 @router.get(

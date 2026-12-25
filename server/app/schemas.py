@@ -249,6 +249,20 @@ class RecordedPrograms(BaseModel):
     total: int
     recorded_programs: list[RecordedProgram]
 
+# 録画フォルダがあるドライブの容量
+class RecordedFolderStorage(BaseModel):
+    # 録画フォルダのパス
+    path: str
+    # 録画フォルダがあるドライブの全体の容量 (バイト)
+    total_bytes: int
+    # 録画フォルダがあるドライブの使用済みの容量 (バイト)
+    used_bytes: int
+    # 録画フォルダがあるドライブの空き容量 (バイト)
+    free_bytes: int
+
+class RecordedFoldersStorage(BaseModel):
+    recorded_folders: list[RecordedFolderStorage]
+
 class OfflineVideoStreamMetadata(BaseModel):
     # 保存対象の録画番組 ID
     video_id: int
