@@ -21,7 +21,7 @@
                             <div class="videos-storage__heading">
                                 <Icon icon="fluent:hard-drive-20-regular" width="18px" height="18px" />
                                 <span class="videos-storage__label">空き容量</span>
-                                <span class="videos-storage__path" v-if="(storage?.recorded_folders.length ?? 0) > 1">{{folder.path}}</span>
+                                <span class="videos-storage__path">{{folder.path}}</span>
                                 <span class="videos-storage__value">
                                     <strong>{{formatBytes(folder.free_bytes)}}</strong> / {{formatBytes(folder.total_bytes)}}
                                 </span>
@@ -199,11 +199,15 @@ const sectionUpdaters = {
     recentPrograms: fetchRecentPrograms,
     mylistPrograms: fetchMylistPrograms,
     watchedPrograms: fetchWatchedPrograms,
-    storage: fetchStorage,
 } as const;
 
 // 全セクションの更新を実行
 const updateAllSections = async () => {
+
+    // 録画フォルダの空き容量は、番組一覧の表示とは独立して取得する
+    // ネットワークドライブなどで容量の取得に時間がかかっても、番組一覧は取得できた時点ですぐに表示する
+    fetchStorage();
+
     try {
         // 全セクションの更新関数を実行
         await Promise.all(Object.values(sectionUpdaters).map(updater => updater()));
@@ -312,6 +316,10 @@ onUnmounted(() => {
             gap: 6px;
             font-size: 13.5px;
             color: rgb(var(--v-theme-text-darken-1));
+        }
+
+        &__label {
+            flex-shrink: 0;
         }
 
         &__path {
