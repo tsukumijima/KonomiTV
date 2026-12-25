@@ -101,3 +101,53 @@ async def test_recording_handler_reports_transient_database_error(
 
     assert await getattr(task, '_RecordedScanTask__handleFileChange')(anyio.Path(folder / 'original.ts')) is False
     query.assert_awaited_once()
+
+
+async def test_recording_completion_survives_file_watcher_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    task = object.__new__(RecordedScanTask)
+    monkeypatch.setattr(task, '_is_running', True, raising=False)
+    task.recorded_folders = [anyio.Path('/recordings')]
+    monkeypatch.setattr(task, 'config', SimpleNamespace(video=SimpleNamespace(
+        recorded_folders_polling_interval=5.0,
+        exclude_scan_paths=[],
+    )), raising=False)
+    monkeypatch.setattr(task, 'runBatchScan', AsyncMock())
+    monkeypatch.setattr(task, '_RecordedScanTask__getRecordingWatchPaths', AsyncMock(return_value=(['/recordings'], [])))
+    watcher_stopped = asyncio.Event()
+    check_finished = asyncio.Event()
+    let_watcher_fail = asyncio.Event()
+    let_checks_finish = asyncio.Event()
+
+    async def FailWatch(*args: object, **kwargs: object) -> None:
+        await let_watcher_fail.wait()
+        raise OSError('Simulated watcher failure')
+
+    watch_recorded_folders = task.watchRecordedFolders
+
+    async def Watch() -> None:
+        await watch_recorded_folders()
+        watcher_stopped.set()
+
+    async def CheckCompletion() -> None:
+        let_watcher_fail.set()
+        await let_checks_finish.wait()
+        check_finished.set()
+
+    monkeypatch.setattr(task, '_RecordedScanTask__watchRecordingPaths', FailWatch)
+    monkeypatch.setattr(task, 'watchRecordedFolders', Watch)
+    monkeypatch.setattr(task, '_RecordedScanTask__checkRecordingCompletion', CheckCompletion)
+    monkeypatch.setattr(task, '_RecordedScanTask__checkMissedRecordings', AsyncMock())
+
+    run_task = asyncio.create_task(task.run())
+    try:
+        async with asyncio.timeout(5):
+            await watcher_stopped.wait()
+            let_checks_finish.set()
+            await check_finished.wait()
+            await run_task
+    finally:
+        if not run_task.done():
+            run_task.cancel()
+            await asyncio.gather(run_task, return_exceptions=True)

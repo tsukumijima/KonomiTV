@@ -248,6 +248,8 @@ class RecordedScanTask:
                 self.runBatchScan(),
                 # 録画フォルダの監視を開始
                 self.watchRecordedFolders(),
+                # ファイル監視が終了しても、追跡中の録画の完了確認を続ける
+                self.__checkRecordingCompletion(),
                 # ファイルシステムの変更監視とは独立して、通知漏れを補う
                 self.__checkMissedRecordings(),
             )
@@ -1699,11 +1701,7 @@ class RecordedScanTask:
             if type(pattern) is str and pattern.strip() != ''
         ]
 
-        # 録画完了チェック用のタスク
-        completion_check_task = asyncio.create_task(self.__checkRecordingCompletion())
-
         try:
-            # グループごとに watchfiles を起動するが、録画完了チェックは全グループで1つだけ共有する
             # TaskGroup により、停止時や監視エラー時は他の監視タスクもキャンセルして確実に回収する
             async with asyncio.TaskGroup() as watch_tasks:
                 if native_watch_paths:
@@ -1722,11 +1720,6 @@ class RecordedScanTask:
         except Exception as ex:
             logging.error('Error in file system watch of recording folders:', exc_info=ex)
         finally:
-            completion_check_task.cancel()
-            try:
-                await completion_check_task
-            except asyncio.CancelledError:
-                pass
             logging.info('File system watch of recording folders has been stopped.')
 
 
