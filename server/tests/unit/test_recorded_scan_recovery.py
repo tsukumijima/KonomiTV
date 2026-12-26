@@ -14,6 +14,8 @@ import pytest
 from app.metadata.MetadataAnalyzer import FFprobeExecutionError, MetadataAnalyzer
 from app.metadata.RecordedScanTask import (
     FileRecordingInfo,
+    FileVersion,
+    FileVersionFromStat,
     PendingMove,
     RecordedScanTask,
 )
@@ -47,6 +49,7 @@ async def test_missed_recordings_are_forwarded_to_the_normal_file_handler(
     folder, linked_target = recorded_files
     task = object.__new__(RecordedScanTask)
     task.recorded_folders = [anyio.Path(folder)]
+    task.pending_moves = {}
     monkeypatch.setattr(task, '_is_running', True, raising=False)
     monkeypatch.setattr(task, '_recording_files', {}, raising=False)
     monkeypatch.setattr(task, 'batch_scan_status', SimpleNamespace(is_running=False), raising=False)
@@ -64,6 +67,8 @@ async def test_missed_recordings_are_forwarded_to_the_normal_file_handler(
     scans = 0
 
     async def HandleChange(path: anyio.Path, *, original_file_path: anyio.Path) -> bool:
+        if path.name == 'converted.hevc.ts' and scans == 1:
+            task.pending_moves[path] = PendingMove(1, str(folder / 'registered.ts'), 0, datetime.now(UTC))
         return not (path.name == 'original.ts' and scans == 1)
 
     handle_change = AsyncMock(side_effect=HandleChange)
@@ -72,6 +77,8 @@ async def test_missed_recordings_are_forwarded_to_the_normal_file_handler(
     async def RegisteredPaths(*args: object, **kwargs: object) -> list[str]:
         nonlocal scans
         scans += 1
+        if scans == 2:
+            task.pending_moves.clear()
         if scans == 3:
             monkeypatch.setattr(task, '_is_running', False)
         return [str(folder / 'registered.ts')]
@@ -81,10 +88,11 @@ async def test_missed_recordings_are_forwarded_to_the_normal_file_handler(
     await getattr(task, '_RecordedScanTask__checkMissedRecordings')()
 
     assert scans == 3
-    assert handle_change.await_count == 4
+    assert handle_change.await_count == 5
     handle_change.assert_has_awaits([
         call(anyio.Path(folder / 'original.ts'), original_file_path=anyio.Path(folder / 'original.ts')),
         call(anyio.Path(folder / 'original.ts'), original_file_path=anyio.Path(folder / 'original.ts')),
+        call(anyio.Path(folder / 'converted.hevc.ts'), original_file_path=anyio.Path(folder / 'converted.hevc.ts')),
         call(anyio.Path(folder / 'converted.hevc.ts'), original_file_path=anyio.Path(folder / 'converted.hevc.ts')),
         call(anyio.Path(linked_target), original_file_path=anyio.Path(folder / 'alias')),
     ], any_order=True)
@@ -170,9 +178,10 @@ async def test_recording_completion_retries_temporary_failure(
     monkeypatch.setattr(task, '_pending_moves_checked_at', datetime.now(UTC), raising=False)
     attempts = 0
 
-    async def Process(file_path: anyio.Path) -> bool:
+    async def Process(file_path: anyio.Path, *, expected_file_version: FileVersion | None = None) -> bool:
         nonlocal attempts
         assert file_path not in tracking
+        assert expected_file_version == FileVersionFromStat(stat)
         attempts += 1
         if attempts == 1:
             return False
@@ -183,6 +192,54 @@ async def test_recording_completion_retries_temporary_failure(
     await asyncio.wait_for(getattr(task, '_RecordedScanTask__checkRecordingCompletion')(), timeout=15)
     assert attempts == 2
     assert not tracking
+
+
+async def test_recording_completion_drops_retry_when_file_is_replaced(
+    recorded_files: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    folder, _ = recorded_files
+    path = anyio.Path(folder / 'original.ts')
+    stat = await path.stat()
+    stamp = datetime.fromtimestamp(stat.st_mtime, tz=UTC)
+    recording = FileRecordingInfo(stamp, stamp, stat.st_size, None, completion_retry_version=FileVersionFromStat(stat))
+    replacement = anyio.Path(folder / 'registered.ts')
+    await replacement.replace(path)
+    replacement_stat = await path.stat()
+    assert FileVersionFromStat(replacement_stat) != FileVersionFromStat(stat)
+    task = object.__new__(RecordedScanTask)
+    tracking = {path: recording}
+    monkeypatch.setattr(task, '_recording_files', tracking, raising=False)
+    monkeypatch.setattr(task, '_is_running', True, raising=False)
+    monkeypatch.setattr(task, '_pending_moves_checked_at', datetime.now(UTC), raising=False)
+    process = AsyncMock()
+    monkeypatch.setattr(task, 'processRecordedFile', process)
+
+    async def Stat(path: anyio.Path) -> os.stat_result:
+        monkeypatch.setattr(task, '_is_running', False)
+        return replacement_stat
+
+    monkeypatch.setattr(anyio.Path, 'stat', Stat)
+    await asyncio.wait_for(getattr(task, '_RecordedScanTask__checkRecordingCompletion')(), timeout=10)
+    process.assert_not_awaited()
+    assert not tracking
+
+
+async def test_pending_move_survives_temporary_stat_failure(
+    recorded_files: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    folder, _ = recorded_files
+    file_path = anyio.Path(folder / 'original.ts')
+    pending = PendingMove(1, str(folder / 'registered.ts'), 0, datetime.now(UTC))
+    task = object.__new__(RecordedScanTask)
+    task.pending_moves = {file_path: pending}
+    monkeypatch.setattr(task, '_file_locks', {}, raising=False)
+    monkeypatch.setattr(task, '_file_locks_dict_lock', asyncio.Lock(), raising=False)
+    monkeypatch.setattr(anyio.Path, 'stat', AsyncMock(side_effect=PermissionError('Temporary I/O failure')))
+
+    assert await task.processRecordedFile(file_path) is False
+    assert task.pending_moves.get(file_path) is pending
 
 
 async def test_missed_recording_check_does_not_scan_after_stop(

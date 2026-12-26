@@ -219,9 +219,16 @@ if __name__ == "__main__":
         LoadConfig(bypass_validation=True)
 
         # メタデータを解析
-        from app.metadata.MetadataAnalyzer import MetadataAnalyzer
+        from app.metadata.MetadataAnalyzer import (
+            FFprobeExecutionError,
+            MetadataAnalyzer,
+        )
         analyzer = MetadataAnalyzer(file_path)
-        recorded_program = analyzer.analyze()
+        try:
+            recorded_program = analyzer.analyze()
+        except (FFprobeExecutionError, OSError) as ex:
+            print(f'Error: Could not analyze {file_path}: {ex}')
+            return
         if recorded_program is None:
             print(f'Error: {file_path} is not a valid recorded file.')
             return

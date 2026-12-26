@@ -1264,7 +1264,11 @@ if __name__ == '__main__':
     def main(recorded_file_path: Path = typer.Argument(..., exists=True, file_okay=True, dir_okay=False, readable=True, resolve_path=True)):
         LoadConfig(bypass_validation=True)  # 一度実行しておかないと設定値を参照できない
         metadata_analyzer = MetadataAnalyzer(recorded_file_path)
-        result = metadata_analyzer.analyze()
+        try:
+            result = metadata_analyzer.analyze()
+        except (FFprobeExecutionError, OSError) as ex:
+            logging.error(f'Could not analyze {recorded_file_path}: {ex}')
+            return
         if result is not None:
             print(result)
         else:
