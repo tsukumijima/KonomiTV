@@ -7,6 +7,7 @@ import os
 import pathlib
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from stat import S_ISREG
 from typing import Any, ClassVar, Literal, cast
 
 import anyio
@@ -32,6 +33,13 @@ from app.utils.ProcessLimiter import ProcessLimiter
 from app.utils.TSInformation import TSInformation
 
 
+type FileVersion = tuple[int, int, int, int, int]
+
+
+def FileVersionFromStat(stat: os.stat_result) -> FileVersion:
+    return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+
 @dataclass(slots=True)
 class FileRecordingInfo:
     """
@@ -46,8 +54,9 @@ class FileRecordingInfo:
     file_size: int
     mtime_continuous_start_at: datetime | None
     # 解析失敗後も完了確認に必要な追跡状態を保持し、processRecordedFile() は録画中の再解析を抑止する
-    # __checkRecordingCompletion() が追跡状態を削除してから再解析を呼ぶことで、完了後の再試行は一度だけになる
+    # 完了確認では追跡状態を一時的に外して再解析し、一時障害で失敗した場合のみ追跡を続ける
     is_retry_analysis_after_completion: bool = False
+    completion_retry_version: FileVersion | None = None
 
 
 @dataclass(slots=True)
@@ -122,6 +131,9 @@ class RecordedScanTask:
     # 付け替えを保留している録画ファイルの元のファイルを見回る間隔 (秒)
     PENDING_MOVE_CHECK_INTERVAL_SECONDS: ClassVar[int] = 60
 
+    # ファイルシステムの変更通知が届かなかった録画を見回る間隔
+    MISSED_RECORDING_CHECK_INTERVAL_SECONDS: ClassVar[int] = 300
+
     # 既知のハッシュ衝突が発生しうる file_hash の集合
     KNOWN_COLLISION_FILE_HASHES: ClassVar[set[str]] = {
         'd1dd210d6b1312cb342b56d02bd5e651',
@@ -176,7 +188,7 @@ class RecordedScanTask:
         ## テストから、保留しているかを読むために参照される
         self.pending_moves: dict[anyio.Path, PendingMove] = {}
         # 保留の照合し直しのために作ったタスク (asyncio はタスクを弱い参照で持つため、完了するまでここで参照を持ち続ける)
-        self._pending_move_tasks: set[asyncio.Task[None]] = set()
+        self._pending_move_tasks: set[asyncio.Task[bool]] = set()
         # 付け替えを保留している録画ファイルの元のファイルを最後に見回った日時 (__checkRecordingCompletion() が参照する)
         self._pending_moves_checked_at = datetime.now(tz=JST)
 
@@ -245,6 +257,10 @@ class RecordedScanTask:
                 self.runBatchScan(),
                 # 録画フォルダの監視を開始
                 self.watchRecordedFolders(),
+                # ファイル監視が終了しても、追跡中の録画の完了確認を続ける
+                self.__checkRecordingCompletion(),
+                # ファイルシステムの変更監視とは独立して、通知漏れを補う
+                self.__checkMissedRecordings(),
             )
         except asyncio.CancelledError:
             raise
@@ -252,6 +268,72 @@ class RecordedScanTask:
             logging.error('Error in RecordedScanTask:', exc_info=ex)
         finally:
             self._is_running = False
+
+
+    async def __checkMissedRecordings(self) -> None:
+        """変更通知が届かなかった録画を、通常のファイル変更処理に渡す。"""
+
+        if not self.recorded_folders:
+            return
+
+        exclude_scan_paths = [
+            self.__normalizePathForPrefixMatch(pattern)
+            for pattern in self.config.video.exclude_scan_paths
+            if type(pattern) is str and pattern.strip() != ''
+        ]
+        attempted_files: dict[anyio.Path, tuple[int, int]] = {}
+        while self._is_running:
+            await asyncio.sleep(self.MISSED_RECORDING_CHECK_INTERVAL_SECONDS)
+            if not self._is_running:
+                break
+            if self.batch_scan_status.is_running:
+                continue
+
+            try:
+                now = datetime.now(tz=JST)
+                registered_paths = set(cast(list[str], await RecordedVideo.all().values_list('file_path', flat=True)))
+                current_files: dict[anyio.Path, tuple[int, int]] = {}
+                for folder in self.recorded_folders:
+                    async for original_path in folder.rglob('*'):
+                        if (original_path.name.startswith('._') or
+                            str(original_path) in registered_paths or
+                            self.__normalizePathForPrefixMatch(str(original_path)).startswith(tuple(exclude_scan_paths))):
+                            continue
+                        file_path = await self.resolveRecordedPath(original_path)
+                        if (str(file_path) in registered_paths or
+                            file_path.suffix.lower() not in self.SCAN_TARGET_EXTENSIONS or
+                            file_path in current_files or
+                            file_path in self._recording_files or
+                            file_path in self.pending_moves or
+                            self.__normalizePathForPrefixMatch(str(file_path)).startswith(tuple(exclude_scan_paths))):
+                            continue
+                        try:
+                            file_stat = await file_path.stat()
+                            if file_stat.st_size == 0 or not await file_path.is_file():
+                                continue
+                        except OSError:
+                            # ファイルが消えたり、録画フォルダに一時的にアクセスできない場合は次回に任せる
+                            continue
+
+                        signature = (file_stat.st_size, file_stat.st_mtime_ns)
+                        current_files[file_path] = signature
+                        # 通知が通常どおり届く猶予を設け、録画・コピー中の可能性があるファイルは次回に回す
+                        last_modified = datetime.fromtimestamp(file_stat.st_mtime, tz=JST)
+                        if ((now - last_modified).total_seconds() <= self.RECORDING_MAX_AGE_SECONDS or
+                            attempted_files.get(file_path) == signature or
+                            self.batch_scan_status.is_running):
+                            continue
+                        logging.info(f'{file_path}: Recovering an unregistered recording missed by the file watcher.')
+                        if (await self.__handleFileChange(file_path, original_file_path=original_path) and
+                            file_path not in self.pending_moves):
+                            attempted_files[file_path] = signature
+
+                attempted_files = {
+                    path: signature for path, signature in attempted_files.items()
+                    if current_files.get(path) == signature
+                }
+            except Exception as ex:
+                logging.error('Error checking for unregistered recordings:', exc_info=ex)
 
 
     async def runBatchScan(self) -> None:
@@ -629,7 +711,9 @@ class RecordedScanTask:
         existing_db_recorded_videos: dict[anyio.Path, RecordedVideoSummary] | None = None,
         force_update: bool = False,
         wait_background_analysis: bool = False,
-    ) -> None:
+        *,
+        expected_file_version: FileVersion | None = None,
+    ) -> bool:
         """
         指定された録画ファイルのメタデータを解析し、DB に永続化する
         既に当該ファイルの情報が DB に登録されており、ファイル内容に変更がない場合は何も行われない
@@ -641,6 +725,10 @@ class RecordedScanTask:
                 (ファイル変更イベントから呼ばれた場合、watchfiles 初期化時に取得した全レコードと今で状態が一致しているとは限らないため、None が入る)
             force_update (bool): 既に DB に登録されている録画ファイルのメタデータを強制的に再解析するかどうか (デフォルト: False)
             wait_background_analysis (bool): バックグラウンド解析が完了するまで待つかどうか (デフォルト: False)
+            expected_file_version (FileVersion | None): 録画完了確認で観測したファイルが変わった場合は処理しない
+
+        Returns:
+            bool: この内容での処理を終了した場合は True、ファイルにアクセスできない場合や処理中に例外が発生した場合は False
         """
 
         # ファイルパスに対応するロックを取得または作成
@@ -657,17 +745,19 @@ class RecordedScanTask:
             try:
                 # 万が一この時点でファイルが存在しない場合はスキップ
                 # ファイル変更イベント発火後に即座にファイルが削除される可能性も考慮
-                if not await self.isFileExists(file_path):
+                try:
+                    stat = await file_path.stat()
+                except FileNotFoundError:
                     logging.warning(f'{file_path}: File does not exist after acquiring lock! ignored.')
                     self.pending_moves.pop(file_path, None)  # 付け替えを保留していれば保留から外す
-                    # ロック管理辞書から不要になったロックを削除
-                    async with self._file_locks_dict_lock:
-                        if file_path in self._file_locks and not file_lock.locked():
-                           self._file_locks.pop(file_path, None)
-                    return
+                    return False
+                if not S_ISREG(stat.st_mode):
+                    self.pending_moves.pop(file_path, None)
+                    return True
+                if expected_file_version is not None and FileVersionFromStat(stat) != expected_file_version:
+                    return True
 
                 # ファイルの状態をチェック
-                stat = await file_path.stat()
                 now = datetime.now(tz=JST)
                 file_size = stat.st_size
                 file_created_at = datetime.fromtimestamp(stat.st_ctime, tz=JST)
@@ -676,7 +766,7 @@ class RecordedScanTask:
                 # 全く録画できていない0バイトのファイルをスキップ
                 if file_size == 0:
                     logging.warning(f'{file_path}: File size is 0. ignored.')
-                    return
+                    return True
 
                 # シンボリックリンク経由で検出した場合は元パスと実体パスのマッピングを保持する
                 if original_path_str is not None:
@@ -745,7 +835,7 @@ class RecordedScanTask:
                             logging.info(f'{file_path}: Restored record for reappeared file.')
                             await self.__restartBackgroundAnalysis(file_path, file_path, existing_recorded_video_summary.id)
                         # logging.debug(f'{file_path}: File metadata unchanged, skipping...')
-                        return
+                        return True
 
                 # 現在録画中とマークされているファイルの処理
                 is_recording = file_path in self._recording_files
@@ -753,11 +843,11 @@ class RecordedScanTask:
                     # 録画中に解析が失敗したファイルは、変更イベントや一括スキャンがあっても録画中は再解析しない
                     # 更新日時とサイズの監視は継続し、完了確認が追跡状態を外してから一度だけ再解析する
                     if self._recording_files[file_path].is_retry_analysis_after_completion is True:
-                        return
+                        return True
                     # 既に DB に登録済みで録画中の場合は再解析しない
                     if (existing_recorded_video_summary is not None and
                         existing_recorded_video_summary.status == 'Recording'):
-                        return
+                        return True
                     # まだ DB に登録されていない＆ファイルサイズが前回から変化していない場合
                     recording_info = self._recording_files[file_path]
                     last_size = recording_info.file_size
@@ -766,15 +856,15 @@ class RecordedScanTask:
                         # 最終更新日時の継続更新中でない場合はスキップ
                         if mtime_continuous_start_at is None:
                             logging.warning(f'{file_path}: File is not recording. ignored.')
-                            return
+                            return True
                         # 最終更新日時の継続更新が1分未満の場合もスキップ
                         continuous_duration = (now - mtime_continuous_start_at).total_seconds()
                         if continuous_duration < self.CONTINUOUS_UPDATE_THRESHOLD_SECONDS:
-                            return
+                            return True
                         # 最終更新日時の継続更新が24時間を超えた場合は何かがおかしい可能性が高いため打ち切る
                         if continuous_duration >= self.CONTINUOUS_UPDATE_MAX_SECONDS:
                             logging.warning(f'{file_path}: Continuous mtime updates for {continuous_duration:.1f} seconds. (> {self.CONTINUOUS_UPDATE_MAX_SECONDS}s) ignored.')
-                            return
+                            return True
                         # ここまで到達した時点で（ファイルサイズこそ変化していないが）最終更新日時の推移から1分以上ファイル内容の更新が続いているとみなし、
                         # 後続の処理でメタデータを解析し、解析に成功次第 DB に録画中として登録する
                         # 録画開始前にファイルアロケーションを行う録画予約ソフトでは、録画中も表面上ファイルサイズが変化しない問題への対処
@@ -795,7 +885,7 @@ class RecordedScanTask:
 
                     # 前回の照合で付け替えを保留していれば、その情報を取り出す
                     ## 照合の結果が変わっていれば、保留を続けるときにだけ記録し直す
-                    pending_move = self.pending_moves.pop(file_path, None)
+                    pending_move = self.pending_moves.get(file_path)
 
                     # 照合の間に別の処理が候補のレコードを付け替えたり削除したりしたときは、候補を選び直す
                     is_reselecting = True
@@ -857,6 +947,8 @@ class RecordedScanTask:
 
                             # 移動元のレコードを新しいパスへ付け替え、同じパスにコピー中に作られたレコードがあれば削除する
                             ## 照合の間に別の処理が同じレコードを付け替えたり削除したりしていれば、更新件数が0件になるので候補を選び直す
+                            if expected_file_version is not None and FileVersionFromStat(await file_path.stat()) != expected_file_version:
+                                return True
                             async with transactions.in_transaction():
                                 updated_count = await RecordedVideo.filter(
                                     id = candidate_row['id'],
@@ -878,13 +970,14 @@ class RecordedScanTask:
                                 break
 
                             self._recording_files.pop(file_path, None)  # もし録画中扱いであればここで削除
+                            self.pending_moves.pop(file_path, None)
                             logging.info(f'{file_path}: Moved record from {candidate_row["file_path"]}.')
                             await self.__restartBackgroundAnalysis(
                                 anyio.Path(candidate_row['file_path']),
                                 file_path,
                                 candidate_row['id'],
                             )
-                            return
+                            return True
                         if is_reselecting is True:
                             continue
 
@@ -915,6 +1008,8 @@ class RecordedScanTask:
                                     logging.info(f'{file_path}: Cancelling background analysis task for outdated file content.')
                                     running_task.cancel()
                                     await asyncio.wait([running_task])
+                                if expected_file_version is not None and FileVersionFromStat(await file_path.stat()) != expected_file_version:
+                                    return True
                                 async with transactions.in_transaction():
                                     deleted_count = await RecordedVideo.filter(
                                         id = existing_recorded_video_summary.id,
@@ -932,7 +1027,10 @@ class RecordedScanTask:
                             )
                             if pending_move is None:
                                 logging.info(f'{file_path}: Same content as {candidate_row["file_path"]}. Waiting for the original file to be removed.')
-                            return
+                            return True
+
+                    # 候補の照合が例外なく終了し、保留すべき候補がなくなった場合のみ削除する
+                    self.pending_moves.pop(file_path, None)
 
                 # ProcessPoolExecutor を使い、別プロセス上でメタデータを解析
                 ## メタデータ解析処理は実装上同期 I/O で実装されており、また CPU-bound な処理のため、別プロセスで実行している
@@ -954,11 +1052,11 @@ class RecordedScanTask:
                         await RecordedVideo.filter(id=existing_recorded_video_summary.id).update(status='AnalysisFailed')
                         existing_recorded_video_summary.status = 'AnalysisFailed'
                     # 録画中の解析失敗は完了確認の追跡対象に残し、録画完了時に一度だけ再解析させる
-                    # 録画済みのファイルは _recording_files に存在しないため自動で再試行しない
+                    # 録画済みファイルの例外は呼び出し側に結果を返し、定期確認から再試行できるようにする
                     recording_info_after_failure = self._recording_files.get(file_path)
                     if recording_info_after_failure is not None:
                         recording_info_after_failure.is_retry_analysis_after_completion = True
-                    return
+                    return False
                 finally:
                     if should_wait_executor is True:
                         await ShutdownProcessPoolExecutor(executor, is_cancelled=False)
@@ -974,13 +1072,13 @@ class RecordedScanTask:
                     recording_info_after_failure = self._recording_files.get(file_path)
                     if recording_info_after_failure is not None:
                         recording_info_after_failure.is_retry_analysis_after_completion = True
-                    return
+                    return True
 
                 # 60秒未満のファイルは録画失敗または切り抜きとみなしてスキップ
                 # 録画中だがまだ60秒に満たない場合、今後のファイル変更イベント発火時に60秒を超えていれば録画中ファイルとして処理される
                 if recorded_program.recorded_video.duration < self.MINIMUM_RECORDING_SECONDS:
                     logging.debug(f'{file_path}: This file is too short. (duration {recorded_program.recorded_video.duration:.1f}s < {self.MINIMUM_RECORDING_SECONDS}s) Skipped.')
-                    return
+                    return True
 
                 # 前回の DB 取得からメタデータ解析までの間に他のタスクがレコードを作成/更新している可能性があるため、
                 # メタデータ解析後に再度ファイルパスに対応するレコードを取得する
@@ -998,7 +1096,10 @@ class RecordedScanTask:
                     existing_db_recorded_video_after_analyze is not None and
                     existing_db_recorded_video_after_analyze.status == 'Recorded' and
                     existing_db_recorded_video_after_analyze.file_hash == recorded_program.recorded_video.file_hash):
-                    return
+                    return True
+
+                if expected_file_version is not None and FileVersionFromStat(await file_path.stat()) != expected_file_version:
+                    return True
 
                 # 録画中のファイルとして処理
                 ## 他ドライブからファイルコピー中のファイルも、実際の録画処理より高速に書き込まれるだけで随時書き込まれることに変わりはないので、
@@ -1049,11 +1150,14 @@ class RecordedScanTask:
                 if wait_background_analysis is True and file_path in self._background_tasks:
                     await self._background_tasks[file_path]
 
+                return True
+
             except Exception as ex:
                 # 完了を待つ API には失敗を伝え、成功レスポンスが返るのは解析完了時だけにする
                 if wait_background_analysis is True:
                     raise
                 logging.error(f'{file_path}: Error processing file inside lock:', exc_info=ex)
+                return False
             finally:
                 # 不要になったロックを管理辞書から削除 (ロックが解放された後に行う)
                 async with self._file_locks_dict_lock:
@@ -1626,11 +1730,7 @@ class RecordedScanTask:
             if type(pattern) is str and pattern.strip() != ''
         ]
 
-        # 録画完了チェック用のタスク
-        completion_check_task = asyncio.create_task(self.__checkRecordingCompletion())
-
         try:
-            # グループごとに watchfiles を起動するが、録画完了チェックは全グループで1つだけ共有する
             # TaskGroup により、停止時や監視エラー時は他の監視タスクもキャンセルして確実に回収する
             async with asyncio.TaskGroup() as watch_tasks:
                 if native_watch_paths:
@@ -1649,11 +1749,6 @@ class RecordedScanTask:
         except Exception as ex:
             logging.error('Error in file system watch of recording folders:', exc_info=ex)
         finally:
-            completion_check_task.cancel()
-            try:
-                await completion_check_task
-            except asyncio.CancelledError:
-                pass
             logging.info('File system watch of recording folders has been stopped.')
 
 
@@ -1829,7 +1924,7 @@ class RecordedScanTask:
                     logging.error(f'{file_path}: Error handling file change:', exc_info=ex)
 
 
-    async def __handleFileChange(self, file_path: anyio.Path, original_file_path: anyio.Path | None = None) -> None:
+    async def __handleFileChange(self, file_path: anyio.Path, original_file_path: anyio.Path | None = None) -> bool:
         """
         ファイル追加・変更イベントを受け取り、適切な頻度で __processFile() を呼び出す
         - 録画中ファイルの状態管理
@@ -1839,6 +1934,9 @@ class RecordedScanTask:
         Args:
             file_path (anyio.Path): 解決後のファイルパス
             original_file_path (anyio.Path | None): 監視で検知した元のファイルパス
+
+        Returns:
+            bool: この内容での処理を終了した場合は True、再試行できるエラーが発生した場合は False
         """
 
         try:
@@ -1884,9 +1982,6 @@ class RecordedScanTask:
                 recording_info.file_size = file_size
                 recording_info.mtime_continuous_start_at = mtime_continuous_start_at
 
-                # メタデータ解析を実行
-                await self.processRecordedFile(file_path, original_file_path)
-
             # まだ録画中とマークされていないファイルの処理
             else:
                 # 最終更新時刻から一定時間以上経過している場合は録画中とみなさない
@@ -1900,14 +1995,15 @@ class RecordedScanTask:
                     )
                     logging.info(f'{file_path}: New recording or copying file detected.')
 
-                # メタデータ解析を実行
-                await self.processRecordedFile(file_path, original_file_path)
+            # メタデータ解析を実行
+            return await self.processRecordedFile(file_path, original_file_path)
 
         except FileNotFoundError:
             # ファイルが既に削除されている場合
-            pass
+            return False
         except Exception as ex:
             logging.error(f'{file_path}: Error handling file change:', exc_info=ex)
+            return False
 
 
     async def __handleFileDeletion(
@@ -2045,20 +2141,25 @@ class RecordedScanTask:
     async def __checkRecordingCompletion(self) -> None:
         """
         録画 (またはファイルコピー) の完了状態を定期的にチェックする
-        - 30秒間ファイルの更新がない場合に録画完了 (またはファイルコピー完了) と判断
+        - RECORDING_COMPLETE_SECONDS 秒間ファイルの更新がない場合に録画完了 (またはファイルコピー完了) と判断
         - 完了したファイルは再度メタデータを解析して DB に保存
         """
 
         while self._is_running:
             try:
                 now = datetime.now(tz=JST)
-                completed_files: list[anyio.Path] = []
+                completed_files: list[tuple[anyio.Path, FileRecordingInfo, FileVersion]] = []
 
                 # 録画中ファイルをチェック
-                for file_path, recording_info in self._recording_files.items():
+                for file_path, recording_info in list(self._recording_files.items()):
                     try:
                         # ファイルの現在の状態を取得
                         stat = await file_path.stat()
+                        version = FileVersionFromStat(stat)
+                        if recording_info.completion_retry_version is not None and recording_info.completion_retry_version != version:
+                            if self._recording_files.get(file_path) is recording_info:
+                                self._recording_files.pop(file_path)
+                            continue
                         current_modified = datetime.fromtimestamp(stat.st_mtime, tz=JST)
                         current_size = stat.st_size
 
@@ -2073,26 +2174,30 @@ class RecordedScanTask:
                         # RECORDING_COMPLETE_SECONDS 秒以上更新がなく、かつファイルサイズが変化していない場合は録画完了と判断
                         if ((now - current_modified).total_seconds() >= self.RECORDING_COMPLETE_SECONDS and
                             current_size == recording_info.file_size):
-                            completed_files.append(file_path)
+                            completed_files.append((file_path, recording_info, version))
                     except FileNotFoundError:
                         # ファイルが削除された場合は記録から削除
-                        completed_files.append(file_path)
+                        if self._recording_files.get(file_path) is recording_info:
+                            self._recording_files.pop(file_path, None)
                     except Exception as ex:
                         logging.error(f'{file_path}: Error checking recording completion:', exc_info=ex)
 
                 # 完了したファイルを処理
-                for file_path in completed_files:
+                for file_path, recording_info, version in completed_files:
+                    # 解析中は録画中として扱わず、一時障害時は次の完了確認で再試行する
+                    if self._recording_files.get(file_path) is not recording_info:
+                        continue
+                    self._recording_files.pop(file_path)
+                    processed = False
                     try:
-                        # 記録から削除
-                        self._recording_files.pop(file_path, None)
-
-                        # ファイルが存在する場合のみ再解析
-                        if await self.isFileExists(file_path):
-                            # この時点で、録画（またはファイルコピー）が確実に完了しているはず
-                            logging.info(f'{file_path}: Recording or copying has just completed or has already completed.')
-                            await self.processRecordedFile(file_path)
+                        logging.info(f'{file_path}: Recording or copying has just completed or has already completed.')
+                        processed = await self.processRecordedFile(file_path, expected_file_version=version)
                     except Exception as ex:
                         logging.error(f'{file_path}: Error processing completed file:', exc_info=ex)
+                    finally:
+                        if not processed:
+                            recording_info.completion_retry_version = version
+                            self._recording_files.setdefault(file_path, recording_info)
 
                 # 付け替えを保留している録画ファイルの元のファイルを見回り、なくなっているか読めなくなっていれば照合し直す
                 ## フォルダごと録画フォルダの外へ移したときなどは、中のファイルの削除イベントが届かないため

@@ -21,6 +21,10 @@ from app.utils.TSInformation import TSInformation
 from app.utils.TSKeyFrameSeeker import TSKeyFrameSeeker, TSStreamInfo
 
 
+class FFprobeExecutionError(RuntimeError):
+    """解析対象外ではなく、FFprobe の実行に失敗したことを示す。"""
+
+
 class FFprobeFormat(BaseModel):
     """FFprobe から返される format セクションの情報"""
     format_name: str  # 必須 - "mpegts", "mp4" など
@@ -278,7 +282,7 @@ class MetadataAnalyzer:
         secondary_audio_sampling_rate: int | None = None
 
         # FFprobe から録画ファイルのメディア情報を取得
-        ## 取得に失敗した場合は KonomiTV で再生可能なファイルではないと判断し、None を返す
+        ## 解析対象外は None として扱い、FFprobe 自体の実行エラーは呼び出し元に伝える
         result = self.__analyzeFFprobe()
         if result is None:
             return None
@@ -880,6 +884,8 @@ class MetadataAnalyzer:
 
                 return (duration, valid_data_end)
 
+        except OSError:
+            raise
         except Exception as ex:
             logging.error('Error in fallback duration calculation:', exc_info=ex)
             return None
@@ -1188,6 +1194,8 @@ class MetadataAnalyzer:
             else:
                 # MPEG-TS 形式でない場合は部分解析はせず、全体解析の結果をそのまま設定
                 sample_json = full_json
+        except (FFprobeExecutionError, OSError):
+            raise
         except Exception as ex:
             logging.warning(f'{self.recorded_file_path}: Failed to analyze sample via ffprobe:', exc_info=ex)
             return None
@@ -1224,18 +1232,30 @@ class MetadataAnalyzer:
         """
 
         try:
-            cmd = [LIBRARY_PATH['FFprobe'], *args]
+            cmd = [LIBRARY_PATH['FFprobe'], '-show_error', *args]
             if input_bytes is None:
                 proc = subprocess.run(cmd, capture_output=True)
             else:
                 proc = subprocess.run(cmd, input=input_bytes, capture_output=True)
-            if proc.returncode != 0:
-                logging.warning(f'{self.recorded_file_path}: ffprobe failed with return code {proc.returncode}: {proc.stderr.decode("utf-8", errors="ignore").strip()}')
+        except (OSError, subprocess.SubprocessError) as ex:
+            raise FFprobeExecutionError(f'Failed to run ffprobe for {self.recorded_file_path}') from ex
+
+        try:
+            result = cast(dict[str, Any], json.loads(proc.stdout.decode('utf-8')))
+        except (UnicodeError, ValueError):
+            result = {}
+
+        if proc.returncode != 0:
+            error = result.get('error')
+            # AVERROR_INVALIDDATA は入力が解析対象外。実行環境や I/O のエラーは次回に再試行する
+            if isinstance(error, dict) and error.get('code') == -1094995529:
+                logging.warning(f'{self.recorded_file_path}: ffprobe reported invalid input data.')
                 return None
-            return cast(dict[str, Any], json.loads(proc.stdout.decode('utf-8')))
-        except Exception as ex:
-            logging.warning(f'{self.recorded_file_path}: Failed to run ffprobe:', exc_info=ex)
-            return None
+            stderr = proc.stderr.decode('utf-8', errors='replace').strip()
+            raise FFprobeExecutionError(f'{self.recorded_file_path}: ffprobe exited with {proc.returncode}: {stderr}')
+        if not result:
+            raise FFprobeExecutionError(f'{self.recorded_file_path}: ffprobe returned no valid JSON.')
+        return result
 
 
 if __name__ == '__main__':
@@ -1244,7 +1264,11 @@ if __name__ == '__main__':
     def main(recorded_file_path: Path = typer.Argument(..., exists=True, file_okay=True, dir_okay=False, readable=True, resolve_path=True)):
         LoadConfig(bypass_validation=True)  # 一度実行しておかないと設定値を参照できない
         metadata_analyzer = MetadataAnalyzer(recorded_file_path)
-        result = metadata_analyzer.analyze()
+        try:
+            result = metadata_analyzer.analyze()
+        except (FFprobeExecutionError, OSError) as ex:
+            logging.error(f'Could not analyze {recorded_file_path}: {ex}')
+            return
         if result is not None:
             print(result)
         else:
