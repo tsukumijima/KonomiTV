@@ -46,7 +46,7 @@ class FileRecordingInfo:
     file_size: int
     mtime_continuous_start_at: datetime | None
     # 解析失敗後も完了確認に必要な追跡状態を保持し、processRecordedFile() は録画中の再解析を抑止する
-    # __checkRecordingCompletion() が追跡状態を削除してから再解析を呼ぶことで、完了後の再試行は一度だけになる
+    # 完了確認では追跡状態を一時的に外して再解析し、一時障害で失敗した場合のみ追跡を続ける
     is_retry_analysis_after_completion: bool = False
 
 
@@ -2118,17 +2118,17 @@ class RecordedScanTask:
     async def __checkRecordingCompletion(self) -> None:
         """
         録画 (またはファイルコピー) の完了状態を定期的にチェックする
-        - 30秒間ファイルの更新がない場合に録画完了 (またはファイルコピー完了) と判断
+        - RECORDING_COMPLETE_SECONDS 秒間ファイルの更新がない場合に録画完了 (またはファイルコピー完了) と判断
         - 完了したファイルは再度メタデータを解析して DB に保存
         """
 
         while self._is_running:
             try:
                 now = datetime.now(tz=JST)
-                completed_files: list[anyio.Path] = []
+                completed_files: list[tuple[anyio.Path, FileRecordingInfo]] = []
 
                 # 録画中ファイルをチェック
-                for file_path, recording_info in self._recording_files.items():
+                for file_path, recording_info in list(self._recording_files.items()):
                     try:
                         # ファイルの現在の状態を取得
                         stat = await file_path.stat()
@@ -2146,26 +2146,29 @@ class RecordedScanTask:
                         # RECORDING_COMPLETE_SECONDS 秒以上更新がなく、かつファイルサイズが変化していない場合は録画完了と判断
                         if ((now - current_modified).total_seconds() >= self.RECORDING_COMPLETE_SECONDS and
                             current_size == recording_info.file_size):
-                            completed_files.append(file_path)
+                            completed_files.append((file_path, recording_info))
                     except FileNotFoundError:
                         # ファイルが削除された場合は記録から削除
-                        completed_files.append(file_path)
+                        if self._recording_files.get(file_path) is recording_info:
+                            self._recording_files.pop(file_path, None)
                     except Exception as ex:
                         logging.error(f'{file_path}: Error checking recording completion:', exc_info=ex)
 
                 # 完了したファイルを処理
-                for file_path in completed_files:
+                for file_path, recording_info in completed_files:
+                    # 解析中は録画中として扱わず、一時障害時は次の完了確認で再試行する
+                    if self._recording_files.get(file_path) is not recording_info:
+                        continue
+                    self._recording_files.pop(file_path)
+                    processed = False
                     try:
-                        # 記録から削除
-                        self._recording_files.pop(file_path, None)
-
-                        # ファイルが存在する場合のみ再解析
-                        if await self.isFileExists(file_path):
-                            # この時点で、録画（またはファイルコピー）が確実に完了しているはず
-                            logging.info(f'{file_path}: Recording or copying has just completed or has already completed.')
-                            await self.processRecordedFile(file_path)
+                        logging.info(f'{file_path}: Recording or copying has just completed or has already completed.')
+                        processed = await self.processRecordedFile(file_path)
                     except Exception as ex:
                         logging.error(f'{file_path}: Error processing completed file:', exc_info=ex)
+                    finally:
+                        if not processed:
+                            self._recording_files.setdefault(file_path, recording_info)
 
                 # 付け替えを保留している録画ファイルの元のファイルを見回り、なくなっているか読めなくなっていれば照合し直す
                 ## フォルダごと録画フォルダの外へ移したときなどは、中のファイルの削除イベントが届かないため

@@ -884,6 +884,8 @@ class MetadataAnalyzer:
 
                 return (duration, valid_data_end)
 
+        except OSError:
+            raise
         except Exception as ex:
             logging.error('Error in fallback duration calculation:', exc_info=ex)
             return None
@@ -1192,7 +1194,7 @@ class MetadataAnalyzer:
             else:
                 # MPEG-TS 形式でない場合は部分解析はせず、全体解析の結果をそのまま設定
                 sample_json = full_json
-        except FFprobeExecutionError:
+        except (FFprobeExecutionError, OSError):
             raise
         except Exception as ex:
             logging.warning(f'{self.recorded_file_path}: Failed to analyze sample via ffprobe:', exc_info=ex)

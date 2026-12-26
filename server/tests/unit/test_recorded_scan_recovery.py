@@ -12,7 +12,11 @@ import anyio
 import pytest
 
 from app.metadata.MetadataAnalyzer import FFprobeExecutionError, MetadataAnalyzer
-from app.metadata.RecordedScanTask import PendingMove, RecordedScanTask
+from app.metadata.RecordedScanTask import (
+    FileRecordingInfo,
+    PendingMove,
+    RecordedScanTask,
+)
 from app.models.RecordedVideo import RecordedVideo
 
 
@@ -131,6 +135,54 @@ def test_ffprobe_distinguishes_execution_failure_from_invalid_input(
     assert probe([]) is None
     with pytest.raises(FFprobeExecutionError, match='I/O error'):
         probe([])
+
+
+@pytest.mark.parametrize('duration', ['60.0', None])
+def test_probe_does_not_hide_recording_io_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    duration: str | None,
+) -> None:
+    path = tmp_path / 'unavailable.ts'
+    analyzer = MetadataAnalyzer(path)
+
+    def Probe(args: list[str]) -> dict[str, dict[str, str | None]]:
+        return {'format': {'format_name': 'mpegts', 'duration': duration}}
+
+    monkeypatch.setattr(analyzer, '_MetadataAnalyzer__runFFprobe', Probe)
+    with pytest.raises(FileNotFoundError):
+        analyzer.analyze()
+
+
+async def test_recording_completion_retries_temporary_failure(
+    recorded_files: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    folder, _ = recorded_files
+    path = anyio.Path(folder / 'original.ts')
+    stat = await path.stat()
+    stamp = datetime.fromtimestamp(stat.st_mtime, tz=UTC)
+    recording = FileRecordingInfo(stamp, stamp, stat.st_size, None)
+    tracking = {path: recording}
+    task = object.__new__(RecordedScanTask)
+    monkeypatch.setattr(task, '_is_running', True, raising=False)
+    monkeypatch.setattr(task, '_recording_files', tracking, raising=False)
+    monkeypatch.setattr(task, '_pending_moves_checked_at', datetime.now(UTC), raising=False)
+    attempts = 0
+
+    async def Process(file_path: anyio.Path) -> bool:
+        nonlocal attempts
+        assert file_path not in tracking
+        attempts += 1
+        if attempts == 1:
+            return False
+        monkeypatch.setattr(task, '_is_running', False)
+        return True
+
+    monkeypatch.setattr(task, 'processRecordedFile', Process)
+    await asyncio.wait_for(getattr(task, '_RecordedScanTask__checkRecordingCompletion')(), timeout=15)
+    assert attempts == 2
+    assert not tracking
 
 
 async def test_missed_recording_check_does_not_scan_after_stop(
