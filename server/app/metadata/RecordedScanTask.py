@@ -275,6 +275,8 @@ class RecordedScanTask:
         attempted_files: dict[anyio.Path, tuple[int, int]] = {}
         while self._is_running:
             await asyncio.sleep(self.MISSED_RECORDING_CHECK_INTERVAL_SECONDS)
+            if not self._is_running:
+                break
             if self.batch_scan_status.is_running:
                 continue
 
@@ -867,7 +869,7 @@ class RecordedScanTask:
 
                     # 前回の照合で付け替えを保留していれば、その情報を取り出す
                     ## 照合の結果が変わっていれば、保留を続けるときにだけ記録し直す
-                    pending_move = self.pending_moves.pop(file_path, None)
+                    pending_move = self.pending_moves.get(file_path)
 
                     # 照合の間に別の処理が候補のレコードを付け替えたり削除したりしたときは、候補を選び直す
                     is_reselecting = True
@@ -950,6 +952,7 @@ class RecordedScanTask:
                                 break
 
                             self._recording_files.pop(file_path, None)  # もし録画中扱いであればここで削除
+                            self.pending_moves.pop(file_path, None)
                             logging.info(f'{file_path}: Moved record from {candidate_row["file_path"]}.')
                             await self.__restartBackgroundAnalysis(
                                 anyio.Path(candidate_row['file_path']),
@@ -1005,6 +1008,9 @@ class RecordedScanTask:
                             if pending_move is None:
                                 logging.info(f'{file_path}: Same content as {candidate_row["file_path"]}. Waiting for the original file to be removed.')
                             return True
+
+                    # 候補の照合が例外なく終了し、保留すべき候補がなくなった場合のみ削除する
+                    self.pending_moves.pop(file_path, None)
 
                 # ProcessPoolExecutor を使い、別プロセス上でメタデータを解析
                 ## メタデータ解析処理は実装上同期 I/O で実装されており、また CPU-bound な処理のため、別プロセスで実行している

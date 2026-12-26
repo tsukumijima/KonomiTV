@@ -1,7 +1,9 @@
 
 import asyncio
 import os
+import subprocess
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, call
@@ -9,7 +11,8 @@ from unittest.mock import AsyncMock, call
 import anyio
 import pytest
 
-from app.metadata.RecordedScanTask import RecordedScanTask
+from app.metadata.MetadataAnalyzer import FFprobeExecutionError, MetadataAnalyzer
+from app.metadata.RecordedScanTask import PendingMove, RecordedScanTask
 from app.models.RecordedVideo import RecordedVideo
 
 
@@ -83,24 +86,70 @@ async def test_missed_recordings_are_forwarded_to_the_normal_file_handler(
     ], any_order=True)
 
 
+@pytest.mark.parametrize('has_pending_move', [False, True])
 async def test_recording_handler_reports_transient_database_error(
     recorded_files: tuple[Path, Path],
     monkeypatch: pytest.MonkeyPatch,
+    has_pending_move: bool,
 ) -> None:
     folder, _ = recorded_files
     task = object.__new__(RecordedScanTask)
     monkeypatch.setattr(task, '_recording_files', {}, raising=False)
     monkeypatch.setattr(task, '_file_locks', {}, raising=False)
     monkeypatch.setattr(task, '_file_locks_dict_lock', asyncio.Lock(), raising=False)
-    query = AsyncMock(side_effect=RuntimeError('Temporary database failure'))
+    file_path = anyio.Path(folder / 'original.ts')
+    pending_move = PendingMove(1, str(folder / 'registered.ts'), 0, datetime.now(UTC)) if has_pending_move else None
+    task.pending_moves = {file_path: pending_move} if pending_move is not None else {}
+    failure = RuntimeError('Temporary database failure')
+    query = AsyncMock(side_effect=[[], failure] if has_pending_move else [failure])
 
     def Filter(**kwargs: object) -> SimpleNamespace:
         return SimpleNamespace(values=query)
 
     monkeypatch.setattr(RecordedVideo, 'filter', Filter)
 
-    assert await getattr(task, '_RecordedScanTask__handleFileChange')(anyio.Path(folder / 'original.ts')) is False
-    query.assert_awaited_once()
+    assert await getattr(task, '_RecordedScanTask__handleFileChange')(file_path) is False
+    assert query.await_count == (2 if has_pending_move else 1)
+    assert task.pending_moves.get(file_path) is pending_move
+
+
+def test_ffprobe_distinguishes_execution_failure_from_invalid_input(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    analyzer = MetadataAnalyzer(tmp_path / 'recording.ts')
+    probe = getattr(analyzer, '_MetadataAnalyzer__runFFprobe')
+    results = iter([
+        subprocess.CompletedProcess([], 1, b'{"error":{"code":-1094995529}}', b'invalid input'),
+        subprocess.CompletedProcess([], 1, b'{"error":{"code":-5}}', b'I/O error'),
+    ])
+
+    def Run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        return next(results)
+
+    monkeypatch.setattr(subprocess, 'run', Run)
+    assert probe([]) is None
+    with pytest.raises(FFprobeExecutionError, match='I/O error'):
+        probe([])
+
+
+async def test_missed_recording_check_does_not_scan_after_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    task = object.__new__(RecordedScanTask)
+    task.recorded_folders = [anyio.Path('/recordings')]
+    monkeypatch.setattr(task, '_is_running', True, raising=False)
+    monkeypatch.setattr(task, 'config', SimpleNamespace(video=SimpleNamespace(exclude_scan_paths=[])), raising=False)
+    monkeypatch.setattr(task, 'batch_scan_status', SimpleNamespace(is_running=False), raising=False)
+    monkeypatch.setattr(RecordedScanTask, 'MISSED_RECORDING_CHECK_INTERVAL_SECONDS', 0)
+    query = AsyncMock(return_value=[])
+    monkeypatch.setattr(RecordedVideo, 'all', lambda: SimpleNamespace(values_list=query))
+
+    scan_task = asyncio.create_task(getattr(task, '_RecordedScanTask__checkMissedRecordings')())
+    await asyncio.sleep(0)
+    monkeypatch.setattr(task, '_is_running', False)
+    await scan_task
+    query.assert_not_awaited()
 
 
 async def test_recording_completion_survives_file_watcher_error(
